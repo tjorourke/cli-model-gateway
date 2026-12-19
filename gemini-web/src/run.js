@@ -16,7 +16,9 @@ async function gotoSession(page, url) {
   await page.waitForTimeout(800);
 }
 
-// opts: { model, files, timeoutSec, warm, homeUrl, continueSession, session }
+// opts: { model, files, timeoutSec, warm, homeUrl, continueSession, session, state }
+// state: optional object; state.submitted is set to true once the prompt is being submitted,
+// so the caller knows that a later failure must not lead to the prompt being run again.
 // warm: running on the daemon's reusable tab. mode (when not warm): fresh page via goto.
 // Session targeting (warm tab):
 //   default          -> fresh task
@@ -75,7 +77,7 @@ export async function runPromptOnPage(page, prompt, opts) {
   if (opts.files && opts.files.length) await attachFiles(page, opts.files);
   // Count existing replies BEFORE sending so a continued session waits for the NEW turn only.
   const before = await countResponses(page);
-  await sendPrompt(page, prompt);
+  await sendPrompt(page, prompt, () => { if (opts.state) opts.state.submitted = true; });
   const response = await waitForReply(page, before, opts.timeoutSec * 1000);
   // Gemini moves to /sessions/<id> after the first reply of a new task; wait briefly for that.
   const deadline = Date.now() + 5000;

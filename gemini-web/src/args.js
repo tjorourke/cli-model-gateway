@@ -22,7 +22,8 @@ Options:
   --model <mode>               fast|thinking|pro, or auto|neon|hydrogen|carbon (enterprise Gemini).
                                fast/thinking/pro map to Hydrogen/Neon/Carbon there; falls back to the current mode
   --file <path>                Attach a file to the prompt (repeatable)
-  --json                       Print JSON: { prompt, model, response, durationMs, timestamp }
+  --json                       Print JSON: { prompt, model, activeMode, response, durationMs, timestamp }
+                               activeMode is the mode read from the page, or null if it could not be read
   --headed                     Show the browser window (default is headless)
   --timeout <sec>              Seconds to wait for the reply (default 120)
   --no-daemon                  Run one-shot in a fresh browser instead of the warm daemon

@@ -23,8 +23,10 @@ export function readUsageLog(file) {
 }
 
 export function appendUsage(file, entry) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, JSON.stringify(entry) + "\n");
+  // The log holds session URLs: keep it, and a directory created for it, private.
+  // The modes only apply on creation; scripts/install-macos.sh fixes existing files.
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.appendFileSync(file, JSON.stringify(entry) + "\n", { mode: 0o600 });
 }
 
 function sameLocalDay(a, b) {

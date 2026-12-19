@@ -44,6 +44,20 @@ test("append and read round trip", () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("the usage log and its directory are created private (0600 / 0700)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-usage-"));
+  const old = process.umask(0o022); // the default umask would give 0644 / 0755
+  try {
+    const file = path.join(dir, ".gemini-web-cli", "usage.jsonl");
+    appendUsage(file, { timestamp: now.toISOString(), mode: "pro", ok: true });
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+  } finally {
+    process.umask(old);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("missing log reads as empty", () => {
   assert.deepEqual(readUsageLog("/nonexistent/usage.jsonl"), []);
 });

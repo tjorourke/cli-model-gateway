@@ -1,0 +1,19 @@
+{
+  "name": "grok-web-cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Drive grok.com from the terminal with Playwright and a local persistent browser profile",
+  "type": "module",
+  "bin": {
+    "grok-web": "./bin/grok-web.js"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright": "1.59.1"
+  }
+}

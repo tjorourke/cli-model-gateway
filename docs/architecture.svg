@@ -1,0 +1,232 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 2456" width="1600" height="2456" role="img" aria-labelledby="t d" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'>
+<title id="t">subscription-model-gateway architecture overview</title>
+<desc id="d">Clients send OpenAI chat completion requests, optionally over Tailscale HTTPS, to Solo Enterprise for agentgateway on macOS loopback. agentgateway resolves the aliases high, medium, low, grok and image, and fails over across six backends in priority order: gemini-web, claude primary, claude secondary and codex through cli-openai-bridge, then OpenRouter directly, then grok-web through the bridge. Timeouts nest: 100 seconds for the CLI, 120 for the bridge, 150 per attempt and 600 for the whole request.</desc>
+<defs>
+<marker id="a-ink" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#334155"/></marker>
+<marker id="a-red" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#dc2626"/></marker>
+<marker id="a-amber" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#d97706"/></marker>
+<marker id="a-green" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#16a34a"/></marker>
+<marker id="a-grey" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#64748b"/></marker>
+<marker id="a-blue" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#2563eb"/></marker>
+<marker id="a-teal" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#0e7490"/></marker>
+<marker id="a-brown" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#b45309"/></marker>
+<marker id="a-pink" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#be185d"/></marker>
+<marker id="a-violet" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#7c3aed"/></marker>
+</defs>
+<rect x="0" y="0" width="1600" height="2456" fill="#f8fafc"/>
+<rect x="8" y="8" width="1584" height="2440" rx="24" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+<text x="60" y="88" font-size="38" fill="#0f172a" font-weight="700">subscription-model-gateway: architecture overview</text>
+<text x="60" y="126" font-size="20" fill="#475569">Subscription CLIs behind an OpenAI-compatible API, with tier aliases, failover and a UI</text>
+<rect x="60" y="160" width="1480" height="150" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+<text x="90" y="206" font-size="26" fill="#1e3a8a" font-weight="700">Clients</text>
+<text x="90" y="242" font-size="20" fill="#0f172a">Bots, model-router, IDEs, curl</text>
+<text x="90" y="276" font-size="17" fill="#475569">Remote over the tailnet, or local on the Mac</text>
+<text x="760" y="200" font-size="16" fill="#475569" font-weight="700">OpenAI API</text>
+<text x="760" y="232" font-size="23" fill="#0f172a" font-weight="700">POST /v1/chat/completions</text>
+<text x="760" y="280" font-size="19" fill="#475569">model:</text>
+<rect x="830" y="256" width="69.34" height="36" rx="18.0" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+<text x="864.67" y="280.3" font-size="18" fill="#1e3a8a" font-weight="700" text-anchor="middle">high</text>
+<rect x="911.34" y="256" width="105.38" height="36" rx="18.0" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+<text x="964.03" y="280.3" font-size="18" fill="#1e3a8a" font-weight="700" text-anchor="middle">medium</text>
+<rect x="1028.72" y="256" width="60.86" height="36" rx="18.0" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+<text x="1059.15" y="280.3" font-size="18" fill="#1e3a8a" font-weight="700" text-anchor="middle">low</text>
+<rect x="1101.58" y="256" width="72.52" height="36" rx="18.0" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+<text x="1137.84" y="280.3" font-size="18" fill="#1e3a8a" font-weight="700" text-anchor="middle">grok</text>
+<rect x="1186.1" y="256" width="87.36" height="36" rx="18.0" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+<text x="1229.78" y="280.3" font-size="18" fill="#1e3a8a" font-weight="700" text-anchor="middle">image</text>
+<rect x="40" y="440" width="1090" height="1964" rx="20" fill="#ffffff" stroke="#64748b" stroke-width="2.5" stroke-dasharray="10 7"/>
+<rect x="740" y="421" width="370" height="38" rx="19" fill="#334155"/>
+<text x="925" y="446" font-size="18" fill="#ffffff" font-weight="700" text-anchor="middle">macOS machine: loopback only</text>
+<path d="M390 310 L390 354" fill="none" stroke="#7c3aed" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-violet)"/>
+<rect x="80" y="356" width="620" height="210" rx="12" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+<text x="106" y="396" font-size="22" fill="#4c1d95" font-weight="700">Tailscale serve (optional remote access)</text>
+<text x="106" y="434" font-size="18" fill="#0f172a" font-weight="700">HTTPS &lt;tailscale-host&gt; :8448</text>
+<text x="106" y="460" font-size="18" fill="#0f172a">forwards to 127.0.0.1:18790 (proxy)</text>
+<text x="106" y="498" font-size="18" fill="#0f172a" font-weight="700">HTTPS &lt;tailscale-host&gt; :8449</text>
+<text x="106" y="524" font-size="18" fill="#0f172a">forwards to 127.0.0.1:18791 (UI)</text>
+<text x="106" y="552" font-size="15" fill="#475569">Tailnet devices only, limited by Tailscale grants or ACLs</text>
+<rect x="740" y="470" width="370" height="96" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+<text x="762" y="500" font-size="20" fill="#1e3a8a" font-weight="700">Local clients on the Mac</text>
+<text x="762" y="526" font-size="17" fill="#0f172a">call http://127.0.0.1:18790/v1</text>
+<text x="762" y="550" font-size="17" fill="#0f172a">directly, without Tailscale</text>
+<path d="M390 566 L390 618" fill="none" stroke="#334155" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-ink)"/>
+<path d="M925 566 L925 618" fill="none" stroke="#334155" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-ink)"/>
+<rect x="70" y="620" width="1030" height="636" rx="12" fill="#ecfeff" stroke="#0e7490" stroke-width="2"/>
+<text x="96" y="664" font-size="26" fill="#164e63" font-weight="700">Solo Enterprise for agentgateway</text>
+<rect x="519" y="639" width="122.34" height="32" rx="16.0" fill="#0e7490" stroke="#0e7490" stroke-width="1.5"/>
+<text x="580.17" y="660.6" font-size="16" fill="#ffffff" font-weight="700" text-anchor="middle">v2026.12.2</text>
+<rect x="96" y="686" width="234" height="70" rx="10" fill="#ffffff" stroke="#67b7c7" stroke-width="1.5"/>
+<text x="112" y="713" font-size="15" fill="#475569" font-weight="700">Proxy (OpenAI API)</text>
+<text x="112" y="741" font-size="20" fill="#0f172a" font-weight="700">127.0.0.1:18790</text>
+<rect x="344" y="686" width="234" height="70" rx="10" fill="#ffffff" stroke="#67b7c7" stroke-width="1.5"/>
+<text x="360" y="713" font-size="15" fill="#475569" font-weight="700">Enterprise UI</text>
+<text x="360" y="741" font-size="20" fill="#0f172a" font-weight="700">127.0.0.1:18791</text>
+<rect x="592" y="686" width="234" height="70" rx="10" fill="#ffffff" stroke="#67b7c7" stroke-width="1.5"/>
+<text x="608" y="713" font-size="15" fill="#475569" font-weight="700">Admin</text>
+<text x="608" y="741" font-size="20" fill="#0f172a" font-weight="700">127.0.0.1:15000</text>
+<rect x="840" y="686" width="234" height="70" rx="10" fill="#ffffff" stroke="#67b7c7" stroke-width="1.5"/>
+<text x="856" y="713" font-size="15" fill="#475569" font-weight="700">Stats</text>
+<text x="856" y="741" font-size="20" fill="#0f172a" font-weight="700">127.0.0.1:15020</text>
+<rect x="96" y="774" width="978" height="190" rx="10" fill="#ffffff" stroke="#67b7c7" stroke-width="1.5"/>
+<text x="116" y="808" font-size="19" fill="#164e63" font-weight="700">Virtual model aliases (the names clients request)</text>
+<rect x="116" y="826" width="68.28" height="34" rx="17.0" fill="#ecfeff" stroke="#0e7490" stroke-width="1.5"/>
+<text x="150.14" y="848.95" font-size="17" fill="#164e63" font-weight="700" text-anchor="middle">high</text>
+<rect x="194.28" y="826" width="102.2" height="34" rx="17.0" fill="#ecfeff" stroke="#0e7490" stroke-width="1.5"/>
+<text x="245.38" y="848.95" font-size="17" fill="#164e63" font-weight="700" text-anchor="middle">medium</text>
+<rect x="306.48" y="826" width="59.8" height="34" rx="17.0" fill="#ecfeff" stroke="#0e7490" stroke-width="1.5"/>
+<text x="336.38" y="848.95" font-size="17" fill="#164e63" font-weight="700" text-anchor="middle">low</text>
+<text x="400" y="849" font-size="18" fill="#0f172a">failover across six backends, priorities P0 to P5</text>
+<rect x="116" y="870" width="70.4" height="34" rx="17.0" fill="#ecfeff" stroke="#0e7490" stroke-width="1.5"/>
+<text x="151.2" y="892.95" font-size="17" fill="#164e63" font-weight="700" text-anchor="middle">grok</text>
+<text x="400" y="893" font-size="18" fill="#0f172a">grok-web-expert first, then OpenRouter x-ai/grok-4.7</text>
+<rect x="116" y="914" width="84.18" height="34" rx="17.0" fill="#ecfeff" stroke="#0e7490" stroke-width="1.5"/>
+<text x="158.09" y="936.95" font-size="17" fill="#164e63" font-weight="700" text-anchor="middle">image</text>
+<text x="400" y="937" font-size="18" fill="#0f172a">straight to OpenRouter google/gemini-nano-banana-3, no failover</text>
+<rect x="96" y="982" width="482" height="256" rx="10" fill="#ffffff" stroke="#67b7c7" stroke-width="1.5"/>
+<text x="116" y="1016" font-size="19" fill="#164e63" font-weight="700">Failover policy</text>
+<text x="116" y="1046" font-size="15" fill="#475569" font-weight="700">Retry</text>
+<text x="116" y="1071" font-size="18" fill="#0f172a">on 429, 500, 502, 503, 504; 11 retries</text>
+<text x="116" y="1105" font-size="15" fill="#475569" font-weight="700">Health eviction</text>
+<text x="116" y="1130" font-size="18" fill="#0f172a">consecutiveFailures: 1, duration 600s</text>
+<text x="116" y="1164" font-size="15" fill="#475569" font-weight="700">Timeouts</text>
+<text x="116" y="1189" font-size="18" fill="#0f172a">backendRequestTimeout 150s per attempt</text>
+<text x="116" y="1215" font-size="18" fill="#0f172a">requestTimeout 600s total</text>
+<rect x="592" y="982" width="482" height="256" rx="10" fill="#ffffff" stroke="#67b7c7" stroke-width="1.5"/>
+<text x="612" y="1016" font-size="19" fill="#164e63" font-weight="700">Analytics, logs and cost</text>
+<text x="612" y="1046" font-size="15" fill="#475569" font-weight="700">Analytics and Logs for the UI</text>
+<text x="612" y="1071" font-size="18" fill="#0f172a">SQLite, ~/.config/agentgateway/data.db</text>
+<text x="612" y="1105" font-size="15" fill="#475569" font-weight="700">Zero-cost local catalog</text>
+<text x="612" y="1130" font-size="18" fill="#0f172a">costs-local-zero.json overlays the built-in</text>
+<text x="612" y="1156" font-size="18" fill="#0f172a">cost catalog: CLI-backed models cost $0</text>
+<rect x="1180" y="690" width="370" height="368" rx="12" fill="#fdf2f8" stroke="#be185d" stroke-width="2"/>
+<path d="M1100 874 L1178 874" fill="none" stroke="#be185d" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-pink)"/>
+<rect x="1202" y="712" width="52.38" height="34" rx="17.0" fill="#be185d" stroke="#be185d" stroke-width="1.5"/>
+<text x="1228.19" y="734.95" font-size="17" fill="#ffffff" font-weight="700" text-anchor="middle">P4</text>
+<text x="1268" y="737" font-size="25" fill="#831843" font-weight="700">OpenRouter</text>
+<text x="1202" y="774" font-size="16" fill="#475569" font-weight="700">Cloud API, outside the Mac</text>
+<circle cx="1209" cy="806" r="3.5" fill="#be185d"/>
+<text x="1224" y="812" font-size="17" fill="#0f172a">Called by agentgateway directly,</text>
+<text x="1224" y="839" font-size="17" fill="#0f172a">not through the bridge</text>
+<circle cx="1209" cy="868" r="3.5" fill="#be185d"/>
+<text x="1224" y="874" font-size="17" fill="#0f172a">Overflow for high, medium, low</text>
+<circle cx="1209" cy="903" r="3.5" fill="#be185d"/>
+<text x="1224" y="909" font-size="17" fill="#0f172a">Serves image directly</text>
+<circle cx="1209" cy="938" r="3.5" fill="#be185d"/>
+<text x="1224" y="944" font-size="17" fill="#0f172a">Fallback for the grok alias</text>
+<circle cx="1209" cy="973" r="3.5" fill="#be185d"/>
+<text x="1224" y="979" font-size="17" fill="#0f172a">Optional: omitted by</text>
+<text x="1224" y="1006" font-size="16" fill="#0f172a">agentgateway.no-openrouter.yaml</text>
+<path d="M585 1256 L585 1310" fill="none" stroke="#334155" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-ink)"/>
+<rect x="70" y="1312" width="1030" height="452" rx="12" fill="#fffbeb" stroke="#b45309" stroke-width="2"/>
+<text x="96" y="1356" font-size="26" fill="#78350f" font-weight="700">cli-openai-bridge</text>
+<rect x="325" y="1331" width="164.74" height="32" rx="16.0" fill="#b45309" stroke="#b45309" stroke-width="1.5"/>
+<text x="407.37" y="1352.6" font-size="16" fill="#ffffff" font-weight="700" text-anchor="middle">127.0.0.1:18780</text>
+<text x="505.74" y="1354" font-size="18" fill="#475569">zero-dependency Node.js</text>
+<rect x="96" y="1378" width="978" height="136" rx="10" fill="#ffffff" stroke="#e0b070" stroke-width="1.5"/>
+<text x="116" y="1412" font-size="19" fill="#78350f" font-weight="700">Routes, one per backend</text>
+<rect x="116" y="1428" width="123.4" height="34" rx="17.0" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+<text x="177.7" y="1450.95" font-size="17" fill="#78350f" font-weight="700" text-anchor="middle">/gemini/v1</text>
+<rect x="249.4" y="1428" width="200.78" height="34" rx="17.0" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+<text x="349.79" y="1450.95" font-size="17" fill="#78350f" font-weight="700" text-anchor="middle">/claude/primary/v1</text>
+<rect x="460.18" y="1428" width="225.16" height="34" rx="17.0" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+<text x="572.76" y="1450.95" font-size="17" fill="#78350f" font-weight="700" text-anchor="middle">/claude/secondary/v1</text>
+<rect x="695.34" y="1428" width="117.04" height="34" rx="17.0" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+<text x="753.86" y="1450.95" font-size="17" fill="#78350f" font-weight="700" text-anchor="middle">/codex/v1</text>
+<rect x="822.38" y="1428" width="103.26" height="34" rx="17.0" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+<text x="874.01" y="1450.95" font-size="17" fill="#78350f" font-weight="700" text-anchor="middle">/grok/v1</text>
+<text x="116" y="1494" font-size="18" fill="#0f172a">Also /claude/v1 for direct use and GET /claude/profiles/status</text>
+<rect x="96" y="1530" width="482" height="216" rx="10" fill="#ffffff" stroke="#e0b070" stroke-width="1.5"/>
+<text x="116" y="1564" font-size="19" fill="#78350f" font-weight="700">Queues and CLI timeout</text>
+<circle cx="123" cy="1588" r="3.5" fill="#e0b070"/>
+<text x="138" y="1594" font-size="18" fill="#0f172a">gemini-web: serial</text>
+<circle cx="123" cy="1616" r="3.5" fill="#e0b070"/>
+<text x="138" y="1622" font-size="18" fill="#0f172a">grok-web: serial</text>
+<circle cx="123" cy="1644" r="3.5" fill="#e0b070"/>
+<text x="138" y="1650" font-size="18" fill="#0f172a">claude and codex: shared concurrency limit</text>
+<circle cx="123" cy="1672" r="3.5" fill="#e0b070"/>
+<text x="138" y="1678" font-size="18" fill="#0f172a">At most BRIDGE_MAX_QUEUE waiting each</text>
+<circle cx="123" cy="1700" r="3.5" fill="#e0b070"/>
+<text x="138" y="1706" font-size="18" fill="#0f172a">CLI timeout 120s (BRIDGE_TIMEOUT_MS),</text>
+<text x="138" y="1734" font-size="18" fill="#0f172a">then the bridge answers 503</text>
+<rect x="592" y="1530" width="482" height="216" rx="10" fill="#ffffff" stroke="#e0b070" stroke-width="1.5"/>
+<text x="612" y="1564" font-size="19" fill="#78350f" font-weight="700">Claude profiles and usage gate</text>
+<circle cx="619" cy="1588" r="3.5" fill="#e0b070"/>
+<text x="634" y="1594" font-size="18" fill="#0f172a">claude-profiles.json, hot reload</text>
+<circle cx="619" cy="1616" r="3.5" fill="#e0b070"/>
+<text x="634" y="1622" font-size="18" fill="#0f172a">Zero-token get_usage gate per gated</text>
+<text x="634" y="1650" font-size="18" fill="#0f172a">profile (no model call)</text>
+<circle cx="619" cy="1672" r="3.5" fill="#e0b070"/>
+<text x="634" y="1678" font-size="18" fill="#0f172a">Fails closed with 503 at the cap or on</text>
+<text x="634" y="1706" font-size="18" fill="#0f172a">overage, so traffic fails over</text>
+<text x="150" y="1814" font-size="21" fill="#0f172a" font-weight="700">Failover backends for high, medium and low</text>
+<text x="150" y="1840" font-size="16" fill="#475569">In priority order, one CLI run per request</text>
+<rect x="150" y="1860" width="950" height="76" rx="12" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+<rect x="168" y="1874" width="52.38" height="34" rx="17.0" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="194.19" y="1896.95" font-size="17" fill="#ffffff" font-weight="700" text-anchor="middle">P0</text>
+<text x="236" y="1898" font-size="21" fill="#14532d" font-weight="700">gemini-web</text>
+<text x="236" y="1926" font-size="17" fill="#0f172a">Playwright drives gemini.google.com; --timeout 100s</text>
+<rect x="150" y="1948" width="950" height="76" rx="12" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+<rect x="168" y="1962" width="49.2" height="34" rx="17.0" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="192.6" y="1984.95" font-size="17" fill="#ffffff" font-weight="700" text-anchor="middle">P1</text>
+<text x="236" y="1986" font-size="21" fill="#14532d" font-weight="700">claude primary</text>
+<text x="236" y="2014" font-size="17" fill="#0f172a">Claude CLI with the ~/.claude login, ungated</text>
+<rect x="150" y="2036" width="950" height="76" rx="12" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+<rect x="168" y="2050" width="51.32" height="34" rx="17.0" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="193.66" y="2072.95" font-size="17" fill="#ffffff" font-weight="700" text-anchor="middle">P2</text>
+<text x="236" y="2074" font-size="21" fill="#14532d" font-weight="700">claude secondary</text>
+<text x="236" y="2102" font-size="17" fill="#0f172a">Isolated CLAUDE_CONFIG_DIR, usage-gated (for example a 95% cap)</text>
+<rect x="150" y="2124" width="950" height="76" rx="12" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+<rect x="168" y="2138" width="52.38" height="34" rx="17.0" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="194.19" y="2160.95" font-size="17" fill="#ffffff" font-weight="700" text-anchor="middle">P3</text>
+<text x="236" y="2162" font-size="21" fill="#14532d" font-weight="700">codex</text>
+<text x="236" y="2190" font-size="17" fill="#0f172a">OpenAI Codex CLI</text>
+<rect x="150" y="2212" width="950" height="50" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="7 6"/>
+<rect x="168" y="2221" width="49.2" height="32" rx="16.0" fill="#ffffff" stroke="#be185d" stroke-width="1.5"/>
+<text x="192.6" y="2242.6" font-size="16" fill="#831843" font-weight="700" text-anchor="middle">P4</text>
+<text x="236" y="2244" font-size="17" fill="#475569">OpenRouter, in the cloud: called by agentgateway directly, not by the bridge</text>
+<rect x="150" y="2274" width="950" height="102" rx="12" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+<rect x="168" y="2288" width="51.32" height="34" rx="17.0" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="193.66" y="2310.95" font-size="17" fill="#ffffff" font-weight="700" text-anchor="middle">P5</text>
+<text x="236" y="2312" font-size="21" fill="#14532d" font-weight="700">grok-web</text>
+<text x="236" y="2340" font-size="17" fill="#0f172a">Playwright drives grok.com; --timeout 100s; auth-state.json for the re-login alert</text>
+<text x="236" y="2366" font-size="17" fill="#0f172a">Exit code 41 becomes 503 grok_relogin_required</text>
+<path d="M110 1764 L110 2325" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round"/>
+<path d="M110 1898 L148 1898" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-brown)"/>
+<path d="M110 1986 L148 1986" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-brown)"/>
+<path d="M110 2074 L148 2074" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-brown)"/>
+<path d="M110 2162 L148 2162" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-brown)"/>
+<path d="M110 2325 L148 2325" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#a-brown)"/>
+<rect x="1180" y="1312" width="370" height="452" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="1202" y="1354" font-size="23" fill="#0f172a" font-weight="700">Timeout hierarchy</text>
+<text x="1202" y="1382" font-size="16" fill="#475569">Each layer gives up before the next</text>
+<rect x="1202" y="1402" width="326" height="76" rx="10" fill="#f0fdf4" stroke="#15803d" stroke-width="1.5"/>
+<text x="1220" y="1450" font-size="27" fill="#0f172a" font-weight="700">100s</text>
+<text x="1300" y="1435" font-size="17" fill="#0f172a" font-weight="700">CLI reply wait</text>
+<text x="1300" y="1460" font-size="16" fill="#475569">--timeout</text>
+<rect x="1202" y="1490" width="326" height="76" rx="10" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+<text x="1220" y="1538" font-size="27" fill="#0f172a" font-weight="700">120s</text>
+<text x="1300" y="1523" font-size="17" fill="#0f172a" font-weight="700">Bridge, per request</text>
+<text x="1300" y="1548" font-size="16" fill="#475569">BRIDGE_TIMEOUT_MS</text>
+<rect x="1202" y="1578" width="326" height="76" rx="10" fill="#ecfeff" stroke="#0e7490" stroke-width="1.5"/>
+<text x="1220" y="1626" font-size="27" fill="#0f172a" font-weight="700">150s</text>
+<text x="1300" y="1611" font-size="17" fill="#0f172a" font-weight="700">Gateway, per attempt</text>
+<text x="1300" y="1636" font-size="16" fill="#475569">backendRequestTimeout</text>
+<rect x="1202" y="1666" width="326" height="76" rx="10" fill="#ecfeff" stroke="#0e7490" stroke-width="1.5"/>
+<text x="1220" y="1714" font-size="27" fill="#0f172a" font-weight="700">600s</text>
+<text x="1300" y="1699" font-size="17" fill="#0f172a" font-weight="700">Gateway, whole request</text>
+<text x="1300" y="1724" font-size="16" fill="#475569">requestTimeout</text>
+<rect x="1180" y="1860" width="370" height="330" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="1202" y="1902" font-size="23" fill="#0f172a" font-weight="700">Failover in brief</text>
+<circle cx="1209" cy="1936" r="3.5" fill="#64748b"/>
+<text x="1224" y="1942" font-size="17" fill="#0f172a">One 429 or 5xx evicts a target</text>
+<text x="1224" y="1968" font-size="17" fill="#0f172a">for 600s</text>
+<circle cx="1209" cy="1998" r="3.5" fill="#64748b"/>
+<text x="1224" y="2004" font-size="17" fill="#0f172a">The retry moves the request</text>
+<text x="1224" y="2030" font-size="17" fill="#0f172a">to the next priority</text>
+<circle cx="1209" cy="2060" r="3.5" fill="#64748b"/>
+<text x="1224" y="2066" font-size="17" fill="#0f172a">A closed Claude profile answers</text>
+<text x="1224" y="2092" font-size="17" fill="#0f172a">503 at once and costs no time</text>
+<circle cx="1209" cy="2122" r="3.5" fill="#64748b"/>
+<text x="1224" y="2128" font-size="17" fill="#0f172a">An evicted target is not tried</text>
+<text x="1224" y="2154" font-size="17" fill="#0f172a">again by the same request</text>
+</svg>

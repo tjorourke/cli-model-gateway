@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { launchProfile, firstPage, closeContext, STATE_DIR, USAGE_FILE, GEMINI_URL } from "./browser.js";
 import { appendUsage } from "./usage.js";
@@ -23,6 +23,38 @@ export function idleMs() {
 export function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+
+// A PID from the pid file may have been reused by an unrelated process. Only a process
+// whose command line is the daemon's may be signalled.
+export function isDaemonPid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    const command = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 });
+    return command.includes("gemini-web.js daemon run");
+  } catch { return false; }
+}
+
+// Serial queue for the daemon's single browser tab. A pushed task whose client has gone
+// by the time it reaches the front is skipped, so an abandoned prompt is never sent.
+export function createPromptQueue({ onSkip = () => {}, onError = () => {} } = {}) {
+  let chain = Promise.resolve();
+  let depth = 0;
+  return {
+    get depth() { return depth; },
+    // Runs after everything queued so far, without counting as a queued prompt.
+    run(task) { chain = chain.then(task).catch(onError); return chain; },
+    push(task, isGone = () => false) {
+      depth++;
+      chain = chain.then(async () => {
+        try {
+          if (isGone()) onSkip();
+          else await task();
+        } finally { depth--; }
+      }).catch(onError);
+      return chain;
+    },
+  };
 }
 
 export function readPidFile() {
@@ -93,7 +125,7 @@ export async function startDaemon({ waitMs = 60000 } = {}) {
     await cleanStaleDaemonFiles();
     fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
     const bin = fileURLToPath(new URL("../bin/gemini-web.js", import.meta.url));
-    const log = fs.openSync(LOG_PATH, "a");
+    const log = fs.openSync(LOG_PATH, "a", 0o600);
     const child = spawn(process.execPath, [bin, "daemon", "run"], { detached: true, stdio: ["ignore", log, log], env: process.env });
     child.unref();
     fs.closeSync(log);
@@ -110,8 +142,13 @@ export async function stopDaemon({ waitMs = 20000 } = {}) {
   const info = readPidFile();
   const listening = await socketAlive();
   if (!listening) {
-    if (info && pidAlive(info.pid)) {
+    if (info && pidAlive(info.pid) && isDaemonPid(info.pid)) {
       try { process.kill(info.pid, "SIGTERM"); } catch { /* gone */ }
+    } else if (info && pidAlive(info.pid)) {
+      // The PID now belongs to some other process: leave it alone, the files are stale.
+      unlink(SOCK_PATH);
+      unlink(PID_PATH);
+      return { stopped: false, wasRunning: false, staleCleaned: true };
     } else {
       const stale = !!(info || fs.existsSync(SOCK_PATH));
       await cleanStaleDaemonFiles();
@@ -123,10 +160,10 @@ export async function stopDaemon({ waitMs = 20000 } = {}) {
   const pid = info && info.pid;
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
-    if (!fs.existsSync(SOCK_PATH) && !fs.existsSync(PID_PATH) && !(pid && pidAlive(pid))) return { stopped: true, wasRunning: true };
+    if (!fs.existsSync(SOCK_PATH) && !fs.existsSync(PID_PATH) && !(pid && pidAlive(pid) && isDaemonPid(pid))) return { stopped: true, wasRunning: true };
     await sleep(200);
   }
-  if (pid && pidAlive(pid)) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+  if (pid && pidAlive(pid) && isDaemonPid(pid)) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
   await sleep(300);
   unlink(SOCK_PATH);
   unlink(PID_PATH);
@@ -140,7 +177,10 @@ export async function daemonPrompt(payload) {
   try {
     return await request({ type: "prompt", ...payload }, timeoutMs);
   } catch (e) {
-    if (e.code === "DAEMON_TIMEOUT") throw e;
+    // Resend only when the connection was never established, so the daemon cannot have
+    // received the prompt. After any other failure (the daemon died or closed the
+    // connection mid-prompt, a timeout) the prompt may already have been submitted.
+    if (e.code !== "ENOENT" && e.code !== "ECONNREFUSED") throw e;
     await startDaemon();
     return request({ type: "prompt", ...payload }, timeoutMs);
   }
@@ -150,7 +190,7 @@ export async function daemonPrompt(payload) {
 
 export async function runDaemon() {
   fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-  const log = (...a) => { try { fs.appendFileSync(LOG_PATH, new Date().toISOString() + " " + a.join(" ") + "\n"); } catch { /* ignore */ } };
+  const log = (...a) => { try { fs.appendFileSync(LOG_PATH, new Date().toISOString() + " " + a.join(" ") + "\n", { mode: 0o600 }); } catch { /* ignore */ } };
 
   if (await socketAlive()) { log("another daemon is already listening; exiting"); return 0; }
   const info = readPidFile();
@@ -164,8 +204,10 @@ export async function runDaemon() {
   let homeUrl = null;
   let browserClosed = false;
   let served = 0;
-  let queueDepth = 0;
-  let chain = Promise.resolve();
+  const queue = createPromptQueue({
+    onSkip: () => log("skipped a queued prompt whose client had disconnected"),
+    onError: (e) => log("queue error: " + e.message),
+  });
   let stopping = false;
 
   async function launch() {
@@ -204,11 +246,13 @@ export async function runDaemon() {
     let sessionUrl = null;
     let sessionName = msg.session || null;
     let how = null;
+    // submitted turns true once the prompt is being sent to Gemini.
+    const state = { submitted: false };
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           await ensureBrowser();
-          const r = await runPromptOnPage(page, msg.prompt, { model: msg.model, files, timeoutSec: msg.timeoutSec, warm: true, homeUrl, continueSession: !!msg.continueSession, session: msg.session || null });
+          const r = await runPromptOnPage(page, msg.prompt, { model: msg.model, files, timeoutSec: msg.timeoutSec, warm: true, homeUrl, continueSession: !!msg.continueSession, session: msg.session || null, state });
           response = r.response;
           mode = r.mode;
           sessionUrl = r.sessionUrl;
@@ -218,7 +262,8 @@ export async function runDaemon() {
           break;
         } catch (e) {
           const browserProblem = !healthy() || /closed|crashed|Target page|disconnected/i.test(e.message || "");
-          if (attempt === 1 || !browserProblem || e instanceof NotSignedInError) throw e;
+          // Never run a prompt a second time once it has been submitted.
+          if (attempt === 1 || !browserProblem || e instanceof NotSignedInError || state.submitted) throw e;
           log("browser problem during prompt, relaunching once: " + String(e.message).split("\n")[0]);
           await dropBrowser();
         }
@@ -242,12 +287,14 @@ export async function runDaemon() {
         ...(sessionName ? { session: sessionName } : {}),
       });
     } catch (e) { log("could not write usage log: " + e.message); }
-    return { ok, response, model: mode.active || msg.model || "default", note: mode.note || null, durationMs, timestamp, error, sessionUrl, session: sessionName, how };
+    return { ok, response, model: mode.active || msg.model || "default", activeMode: mode.active || null, note: mode.note || null, durationMs, timestamp, error, sessionUrl, session: sessionName, how };
   }
 
   const server = net.createServer((sock) => {
     let buf = "";
+    let gone = false; // the client hung up (for example the bridge stopped it on a timeout)
     sock.on("error", () => {});
+    sock.on("close", () => { gone = true; });
     sock.on("data", (d) => {
       buf += d.toString("utf8");
       const nl = buf.indexOf("\n");
@@ -260,16 +307,15 @@ export async function runDaemon() {
       if (msg.type === "status") {
         return reply({
           ok: true, pid: process.pid, startedAt: new Date(startedAt).toISOString(), uptimeMs: Date.now() - startedAt,
-          idleMs: Date.now() - lastActivity, idleTimeoutMs: idleMs(), served, queued: queueDepth, browserAlive: healthy(), homeUrl,
+          idleMs: Date.now() - lastActivity, idleTimeoutMs: idleMs(), served, queued: queue.depth, browserAlive: healthy(), homeUrl,
         });
       }
       if (msg.type === "stop") { reply({ ok: true }); setTimeout(() => shutdown("stop request"), 50); return; }
       if (msg.type === "prompt") {
-        queueDepth++;
-        chain = chain.then(async () => {
+        queue.push(async () => {
           try { reply(await handlePrompt(msg)); }
-          finally { queueDepth--; lastActivity = Date.now(); }
-        }).catch((e) => { log("queue error: " + e.message); });
+          finally { lastActivity = Date.now(); }
+        }, () => gone);
         return;
       }
       reply({ ok: false, error: { message: "unknown request", code: 1 } });
@@ -301,10 +347,10 @@ export async function runDaemon() {
   log("daemon listening on " + SOCK_PATH + " pid " + process.pid);
 
   // Warm the browser straight away.
-  chain = chain.then(() => launch()).catch((e) => { log("initial launch failed: " + String(e.message).split("\n")[0]); context = null; page = null; });
+  queue.run(() => launch().catch((e) => { log("initial launch failed: " + String(e.message).split("\n")[0]); context = null; page = null; }));
 
   setInterval(() => {
-    if (queueDepth === 0 && Date.now() - lastActivity >= idleMs()) shutdown("idle for " + Math.round(idleMs() / 1000) + "s");
+    if (queue.depth === 0 && Date.now() - lastActivity >= idleMs()) shutdown("idle for " + Math.round(idleMs() / 1000) + "s");
   }, Math.min(30000, Math.max(1000, Math.floor(idleMs() / 4))));
 
   process.on("SIGTERM", () => shutdown("SIGTERM"));

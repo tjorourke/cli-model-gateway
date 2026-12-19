@@ -1,0 +1,6 @@
+{
+  "profiles": [
+    { "name": "primary", "configDir": "~/.claude" },
+    { "name": "secondary", "configDir": "~/.claude-secondary", "maxUsagePct": 85, "blockOverage": true, "pollIntervalSec": 600 }
+  ]
+}

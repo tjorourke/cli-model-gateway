@@ -201,10 +201,26 @@ async function readResponses(page) {
   return out;
 }
 
-export async function sendPrompt(page, prompt) {
+// Empty the prompt box and confirm it is empty, so text left over from an earlier
+// (failed or abandoned) prompt is never sent along with the next one.
+export async function clearComposer(page, composer) {
+  const text = async () => ((await composer.innerText()) || "").trim();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await composer.click();
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.press("Backspace");
+    await page.waitForTimeout(150);
+    if ((await text()) === "") return;
+  }
+  throw new Error("Could not clear the Gemini prompt box; refusing to send on top of leftover text.");
+}
+
+// onSubmit, when given, is called just before the prompt is actually submitted (send
+// click or Enter). Anything thrown before that point happened with nothing sent.
+export async function sendPrompt(page, prompt, onSubmit) {
   const composer = await firstVisible(page, SEL.composer, 15000);
   if (!composer) throw new Error("Could not find the Gemini prompt box. The page layout may have changed; retry with --headed to look.");
-  await composer.click();
+  await clearComposer(page, composer);
   // insertText keeps newlines without sending the prompt early.
   await page.keyboard.insertText(prompt);
   await page.waitForTimeout(400);
@@ -213,6 +229,9 @@ export async function sendPrompt(page, prompt) {
   if (send) {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline && ((await send.getAttribute("aria-disabled")) === "true" || !(await send.isEnabled()))) await page.waitForTimeout(250);
+  }
+  if (onSubmit) onSubmit();
+  if (send) {
     try { await send.click({ timeout: 10000 }); clicked = true; } catch { clicked = false; }
   }
   if (!clicked) await page.keyboard.press("Enter");

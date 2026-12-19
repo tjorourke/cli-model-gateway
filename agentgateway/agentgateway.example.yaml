@@ -1,0 +1,399 @@
+# yaml-language-server: $schema=https://docs.solo.io/agentgateway/standalone/latest/reference/configuration/config.json
+# agentgateway.example.yaml: a sample Solo Enterprise for agentgateway (standalone)
+# config in front of cli-openai-bridge. It has the same settings as agentgateway.yaml
+# with shorter comments. Copy it, edit the copy, and start the gateway with it:
+#
+#   AGENTGATEWAY_CONFIG=/path/to/your.yaml agentgateway/scripts/run-agentgateway.sh
+#
+# Or edit agentgateway.yaml itself and regenerate agentgateway.no-openrouter.yaml (see
+# "Customising your config" in the README).
+#
+# Placeholders: run-agentgateway.sh replaces __HOME__ with your home directory and
+# __REPO_DIR__ with the path of this checkout, writes the result to
+# ~/.config/agentgateway/run/agentgateway.runtime.yaml and starts agentgateway with
+# that file. Do not pass a file that still contains placeholders to agentgateway.
+#
+# Secrets: no licence key, API key or session key belongs in this file.
+# ENTERPRISE_AGENTGATEWAY_LICENSE_KEY and OPENROUTER_API_KEY come from
+# ~/.config/agentgateway/env (see env.example). This file needs OPENROUTER_API_KEY
+# because of the or-* and image models. Remove those models and their failover targets
+# to run without it.
+#
+# Layout:
+#   - gateways: the OpenAI-compatible proxy on 127.0.0.1:18790 and the UI on
+#     127.0.0.1:18791, both on loopback only.
+#   - llm.models: one internal model per backend. The custom-provider models call
+#     cli-openai-bridge on 127.0.0.1:18780, which needs no API key.
+#   - llm.virtualModels: the aliases that clients request (high, medium, low, grok),
+#     each with failover targets tried from priority 0 upwards.
+#   - A 429 or 5xx evicts a target for 600s, the same as requestTimeout, and the retry
+#     policy moves the request to the next priority.
+
+# Admin and stats listeners stay on loopback so nothing listens on all interfaces.
+config:
+  adminAddr: "127.0.0.1:15000"
+  statsAddr: "127.0.0.1:15020"
+  # SQLite store for the UI's Analytics and Logs. The run script creates the directory
+  # and replaces __HOME__ with your home directory.
+  database:
+    url: sqlite://__HOME__/.config/agentgateway/data.db
+  # Cost catalog sources merge in order, later ones win. This overlay prices the
+  # CLI-backed models at zero: they run on subscriptions, not per-token billing.
+  # __REPO_DIR__ becomes the path of your checkout.
+  modelCatalog:
+    - file: __REPO_DIR__/agentgateway/costs-local-zero.json
+
+gateways:
+  cli:
+    bindAddress: 127.0.0.1
+    port: 18790
+  # Dedicated gateway for the enterprise UI.
+  ui:
+    bindAddress: 127.0.0.1
+    port: 18791
+
+ui:
+  gateways:
+    - ui
+
+llm:
+  gateways:
+    - cli
+
+  policies:
+    retry:
+      attempts: 11
+      codes: [429, 500, 502, 503, 504]
+    # Timeout hierarchy: the bridge stops a CLI after 120s (BRIDGE_TIMEOUT_MS) and
+    # answers 503, each backend attempt may take 150s, and the whole request,
+    # across all retries, may take 600s.
+    timeout:
+      requestTimeout: 600s
+      backendRequestTimeout: 150s
+
+  # One entry per backend model. Remove the entries of a backend you do not use,
+  # together with the failover targets that name them under virtualModels.
+  models:
+    # --- cli-openai-bridge: Gemini CLI -------------------------------------
+    - name: gemini-carbon
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-carbon
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: gemini-neon
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-neon
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: gemini-hydrogen
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-hydrogen
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI -------------------------------------
+    - name: claude-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-fable
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-fable
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI, profile "primary" -------------------------
+    - name: claude-primary-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-primary-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI, profile "secondary" -------------------------
+    - name: claude-secondary-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-secondary-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Codex CLI --------------------------------------
+    - name: codex-astra
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: codex-astra
+        baseUrl: http://127.0.0.1:18780/codex/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: grok-web (grok.com), last failover priority ------
+    - name: grok-web-expert
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: grok-web-expert
+        baseUrl: http://127.0.0.1:18780/grok/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: grok-web-fast
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: grok-web-fast
+        baseUrl: http://127.0.0.1:18780/grok/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- OpenRouter overflow (internal, after the CLIs and before grok-web) --
+    - name: or-high
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-opus-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: or-medium
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-sonnet-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: or-low
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-sonnet-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # Second target of the public "grok" virtual model, behind grok-web-expert.
+    - name: or-grok
+      visibility: internal
+      provider: openrouter
+      params:
+        model: x-ai/grok-4.7
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- OpenRouter model requestable directly -----------------------------
+    - name: image
+      visibility: public
+      provider: openrouter
+      params:
+        model: google/gemini-nano-banana-3
+        apiKey: "$OPENROUTER_API_KEY"
+
+  # Tier aliases and the grok alias. Virtual model names are what clients request;
+  # failover targets are concrete llm.models entries, lower priority first. Change the
+  # priority numbers to change the order in which the backends are tried.
+  virtualModels:
+    - name: high
+      routing:
+        failover:
+          targets:
+            - model: gemini-carbon
+              priority: 0
+            - model: claude-primary-opus
+              priority: 1
+            - model: claude-secondary-opus
+              priority: 2
+            - model: codex-astra
+              priority: 3
+            - model: or-high
+              priority: 4
+            - model: grok-web-expert
+              priority: 5
+
+    - name: medium
+      routing:
+        failover:
+          targets:
+            - model: gemini-neon
+              priority: 0
+            - model: claude-primary-sonnet
+              priority: 1
+            - model: claude-secondary-sonnet
+              priority: 2
+            - model: codex-astra
+              priority: 3
+            - model: or-medium
+              priority: 4
+            - model: grok-web-expert
+              priority: 5
+
+    - name: low
+      routing:
+        failover:
+          targets:
+            - model: gemini-hydrogen
+              priority: 0
+            - model: claude-primary-sonnet
+              priority: 1
+            - model: claude-secondary-sonnet
+              priority: 2
+            - model: codex-astra
+              priority: 3
+            - model: or-low
+              priority: 4
+            - model: grok-web-expert
+              priority: 5
+
+    # Explicit Grok: grok.com through grok-web first, OpenRouter as the fallback.
+    - name: grok
+      routing:
+        failover:
+          targets:
+            - model: grok-web-expert
+              priority: 0
+            - model: or-grok
+              priority: 1

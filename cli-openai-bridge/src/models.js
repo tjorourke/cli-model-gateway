@@ -2,7 +2,7 @@
 
 import { badRequest, notFound } from './errors.js';
 
-export const PROVIDERS = ['gemini', 'claude', 'codex'];
+export const PROVIDERS = ['gemini', 'claude', 'codex', 'grok'];
 
 // name -> { provider, cliModel }
 export const MODELS = {
@@ -13,12 +13,16 @@ export const MODELS = {
   'claude-sonnet': { provider: 'claude', cliModel: 'sonnet' },
   'claude-fable': { provider: 'claude', cliModel: 'fable' },
   'codex-astra': { provider: 'codex', cliModel: 'gpt-6.3-astra' },
+  // cliModel is the label in the grok.com model picker, passed as grok-web --model.
+  'grok-web-expert': { provider: 'grok', cliModel: 'Expert' },
+  'grok-web-fast': { provider: 'grok', cliModel: 'Fast' },
 };
 
 export const PROVIDER_DEFAULTS = {
   gemini: 'gemini-neon',
   claude: 'claude-sonnet',
   codex: 'codex-astra',
+  grok: 'grok-web-expert',
 };
 
 // Tier alias -> model, per provider. Without a provider path the gemini column is used.
@@ -26,6 +30,7 @@ export const TIERS = {
   gemini: { high: 'gemini-carbon', medium: 'gemini-neon', low: 'gemini-hydrogen' },
   claude: { high: 'claude-opus', medium: 'claude-sonnet', low: 'claude-sonnet' },
   codex: { high: 'codex-astra', medium: 'codex-astra', low: 'codex-astra' },
+  grok: { high: 'grok-web-expert', medium: 'grok-web-expert', low: 'grok-web-fast' },
 };
 
 export function listModels(provider) {

@@ -2,6 +2,7 @@
 .env
 .env.*
 env
+!env.example
 *.key
 *.pem
 
@@ -11,9 +12,14 @@ env
 sessions.json
 usage.jsonl
 .gemini-web-profile/
+.grok-web-cli/
+auth-state.json
 
 # Dependencies, logs and clutter
 node_modules/
 *.log
 .DS_Store
 *.bak*
+
+# Local Claude profiles (see claude-profiles.example.json)
+claude-profiles.json

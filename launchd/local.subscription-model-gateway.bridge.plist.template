@@ -3,24 +3,28 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.tomorourke.cli-openai-bridge</string>
+	<string>local.subscription-model-gateway.bridge</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/opt/homebrew/bin/node</string>
-		<string>/Users/tomorourke/code/cli-openai-bridge/src/server.js</string>
+		<string>__NODE_BIN__</string>
+		<string>__REPO_DIR__/cli-openai-bridge/src/server.js</string>
 	</array>
 	<key>WorkingDirectory</key>
-	<string>/Users/tomorourke/code/cli-openai-bridge</string>
+	<string>__REPO_DIR__/cli-openai-bridge</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>/Users/tomorourke/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+		<string>__HOME__/.local/bin:__NODE_DIR__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
 		<key>HOME</key>
-		<string>/Users/tomorourke</string>
+		<string>__HOME__</string>
 		<key>BRIDGE_HOST</key>
 		<string>127.0.0.1</string>
 		<key>BRIDGE_PORT</key>
 		<string>18780</string>
+		<key>GEMINI_WEB_BIN</key>
+		<string>__REPO_DIR__/gemini-web/gemini-web.sh</string>
+		<key>GROK_WEB_BIN</key>
+		<string>__REPO_DIR__/grok-web/grok-web.sh</string>
 		<key>BRIDGE_CAPS</key>
 		<string>gemini-carbon=10/5h,gemini-neon=30/5h,gemini-hydrogen=100/5h</string>
 	</dict>
@@ -29,8 +33,8 @@
 	<key>KeepAlive</key>
 	<true/>
 	<key>StandardOutPath</key>
-	<string>/Users/tomorourke/Library/Logs/cli-openai-bridge.log</string>
+	<string>__HOME__/Library/Logs/cli-openai-bridge.log</string>
 	<key>StandardErrorPath</key>
-	<string>/Users/tomorourke/Library/Logs/cli-openai-bridge.log</string>
+	<string>__HOME__/Library/Logs/cli-openai-bridge.log</string>
 </dict>
 </plist>

@@ -3,12 +3,15 @@
 
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Caps } from './caps.js';
-import { complete } from './cli.js';
-import { HttpError, badRequest, notFound, rateLimited } from './errors.js';
-import { Limiter } from './limiter.js';
+import { complete, terminateActive } from './cli.js';
+import { HttpError, badRequest, notFound, rateLimited, unavailable } from './errors.js';
+import { Limiter, QueueFullError } from './limiter.js';
 import { MODELS, PROVIDERS, listModels, resolveModel } from './models.js';
+import { Profiles } from './profiles.js';
 import { buildPrompt } from './prompt.js';
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -17,6 +20,19 @@ const OWNER = 'cli-openai-bridge';
 function intEnv(value, fallback) {
   const parsed = Number.parseInt(value ?? '', 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/** Like intEnv, but zero is a valid value. */
+function nonNegativeIntEnv(value, fallback) {
+  const parsed = /^\s*\d+\s*$/.test(value ?? '') ? Number.parseInt(value, 10) : NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/** BRIDGE_PORT: unset or empty gives the fallback, 0 asks for an ephemeral port. Throws on anything else that is not a port. */
+export function portEnv(value, fallback) {
+  if (value === undefined || value === '') return fallback;
+  if (!/^\d+$/.test(value) || Number(value) > 65535) throw new Error(`Invalid BRIDGE_PORT "${value}"`);
+  return Number(value);
 }
 
 export function isLoopback(host) {
@@ -52,16 +68,27 @@ function sendJson(res, status, body) {
  *   env    environment to read settings from (default process.env)
  *   run    low-level CLI runner, see runCli in cli.js (inject a fake in tests)
  *   log    function receiving one line per request (default console.log)
- *   now    clock used for caps (default Date.now)
+ *   now    clock used for caps and the Claude usage gate (default Date.now)
+ *   poll   Claude usage poller, see pollUsage in profiles.js (inject a fake in tests)
  */
-export function createApp({ env = process.env, run, log = console.log, now = Date.now } = {}) {
-  const timeoutMs = intEnv(env.BRIDGE_TIMEOUT_MS, 300_000);
-  const caps = new Caps(env.BRIDGE_CAPS, now);
+export function createApp({ env = process.env, run, log = console.log, now = Date.now, poll } = {}) {
+  const timeoutMs = intEnv(env.BRIDGE_TIMEOUT_MS, 120_000);
+  const caps = new Caps(env.BRIDGE_CAPS, {
+    now,
+    stateFile: env.BRIDGE_CAPS_STATE || path.join(env.HOME || homedir(), '.cli-openai-bridge', 'caps.json'),
+  });
+  // Each limiter has its own waiting queue of at most BRIDGE_MAX_QUEUE requests.
+  // 0 means no waiting at all: a request that cannot start at once gets 503 bridge_busy.
+  const maxQueue = nonNegativeIntEnv(env.BRIDGE_MAX_QUEUE, 32);
   const limiters = {
-    gemini: new Limiter(1), // one browser profile: strictly one at a time
-    shared: new Limiter(intEnv(env.BRIDGE_MAX_CONCURRENT, 4)),
+    gemini: new Limiter(1, maxQueue), // one browser profile: strictly one at a time
+    grok: new Limiter(1, maxQueue), // the same for grok-web's profile
+    shared: new Limiter(intEnv(env.BRIDGE_MAX_CONCURRENT, 4), maxQueue),
   };
+  const capExceeded = (model) => rateLimited(`Local cap for model "${model}" has been reached`, 'local_cap_exceeded');
   const created = Math.floor(Date.now() / 1000);
+  // Claude account profiles and their usage gates (see profiles.js).
+  const profiles = new Profiles({ env, now, log, ...(poll ? { poll } : {}) });
 
   function modelList(provider) {
     return {
@@ -70,7 +97,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     };
   }
 
-  async function chat(req, res, provider, ctx) {
+  async function chat(req, res, provider, ctx, profileName) {
     const raw = await readBody(req);
     let body;
     try {
@@ -91,25 +118,54 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     ctx.model = requested === model ? model : `${requested}->${model}`;
     const prompt = buildPrompt(body.messages);
 
-    if (!caps.tryAcquire(model)) {
-      throw rateLimited(`Local cap for model "${model}" has been reached`, 'local_cap_exceeded');
-    }
-
+    // Every Claude model runs under a profile: the named one, or the first for /claude/v1
+    // and /v1. The gate is checked here (waiting for a first usage reading if there is
+    // none yet) and again just before the CLI starts.
+    // Registered before any wait (the first usage poll, the queue), so a client that
+    // disconnects during one never gets a CLI run.
     const abort = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) abort.abort();
     });
-    const limiter = MODELS[model].provider === 'gemini' ? limiters.gemini : limiters.shared;
+    const clientClosed = () => new HttpError(503, 'Client disconnected before the request ran', 'server_error', 'client_closed');
+
+    let profile = null;
+    if (MODELS[model].provider === 'claude') {
+      profile = profiles.resolve(profileName);
+      await profiles.admit(profile);
+      if (abort.signal.aborted) throw clientClosed();
+    }
+    // CLI options of the profile as it is defined when the run starts.
+    const cliOptionsFor = (current) => ({
+      childEnv: profiles.childEnv(current),
+      // Gated profiles use stream-json so that rate_limit_event lines can be seen.
+      claude: current.gated ? { stream: true, onRateLimit: (info) => profiles.onRateLimit(current, info) } : {},
+    });
+
+    // Early answer only: the cap slot itself is taken just before the CLI is dispatched.
+    if (!caps.available(model)) throw capExceeded(model);
+    const limiter = limiters[MODELS[model].provider] ?? limiters.shared;
+    // The deadline started when the request arrived, so time spent in the queue counts.
+    const deadline = ctx.arrived + timeoutMs;
     let result;
     try {
-      result = await limiter.run(
-        () => complete({ model, prompt, env, timeoutMs, signal: abort.signal, run }),
-        abort.signal,
-      );
+      result = await limiter.run(() => {
+        // Out of the queue: a request that was dropped while waiting never gets here.
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw unavailable('The request waited in the bridge queue for too long, try again later', 'bridge_busy');
+        }
+        if (abort.signal.aborted) throw clientClosed();
+        // The gate again, against the profile's current definition, which the run then uses.
+        const cliOptions = profile ? cliOptionsFor(profiles.check(profile)) : {};
+        if (!caps.tryAcquire(model)) throw capExceeded(model);
+        return complete({ model, prompt, env, timeoutMs: remaining, signal: abort.signal, run, ...cliOptions });
+      }, abort.signal);
     } catch (error) {
-      if (abort.signal.aborted && !(error instanceof HttpError)) {
-        throw new HttpError(503, 'Client disconnected before the request ran', 'server_error', 'client_closed');
+      if (error instanceof QueueFullError) {
+        throw unavailable('The bridge queue is full, try again later', 'bridge_busy');
       }
+      if (abort.signal.aborted && !(error instanceof HttpError)) throw clientClosed();
       throw error;
     }
 
@@ -153,17 +209,31 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
       return sendJson(res, 200, { status: 'ok', models: listModels() });
     }
 
-    const match = /^(?:\/([^/]+))?\/v1\/(models|chat\/completions)$/.exec(pathname);
+    if (pathname === '/claude/profiles/status') {
+      if (req.method !== 'GET') throw methodNotAllowed();
+      const status = profiles.status();
+      if (!status) throw unavailable('The Claude profiles file is invalid; see the bridge log', 'claude_profiles_invalid');
+      return sendJson(res, 200, { profiles: status });
+    }
+
+    // /claude/<profile>/v1/...: a named Claude profile.
+    const named = /^\/claude\/([^/]+)\/v1\/(models|chat\/completions)$/.exec(pathname);
+    const match = named ? [named[0], 'claude', named[2]] : /^(?:\/([^/]+))?\/v1\/(models|chat\/completions)$/.exec(pathname);
     if (!match || (match[1] !== undefined && !PROVIDERS.includes(match[1]))) {
       throw notFound(`Unknown path: ${req.method} ${pathname}`, 'not_found');
     }
     const [, provider, endpoint] = match;
+    const profileName = named ? named[1] : undefined;
     if (endpoint === 'models') {
       if (req.method !== 'GET') throw methodNotAllowed();
+      // Unknown profile or invalid profiles file: 503, as for chat.
+      if (provider === 'claude') profiles.resolve(profileName);
       return sendJson(res, 200, modelList(provider));
     }
     if (req.method !== 'POST') throw methodNotAllowed();
-    return chat(req, res, provider, ctx);
+    // Settle the profile before reading the body, so an unknown one fails fast.
+    if (provider === 'claude') profiles.resolve(profileName);
+    return chat(req, res, provider, ctx, profileName);
   }
 
   const methodNotAllowed = () =>
@@ -171,7 +241,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
 
   async function handler(req, res) {
     const started = Date.now();
-    const ctx = { path: '/', model: '-' };
+    const ctx = { path: '/', model: '-', arrived: started };
     try {
       ctx.path = new URL(req.url, 'http://localhost').pathname;
     } catch {
@@ -193,18 +263,26 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     );
   }
 
-  return { handler, server: http.createServer(handler) };
+  const server = http.createServer(handler);
+  server.on('close', () => profiles.stop());
+  // agentgateway keeps connections to the bridge pooled. Node's default keep-alive
+  // timeout of 5 s could close one just as it is reused, which the gateway would see
+  // as a failed attempt. headersTimeout has to stay above keepAliveTimeout.
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  return { handler, server, profiles };
 }
 
 export function start(env = process.env) {
   const host = env.BRIDGE_HOST || '127.0.0.1';
-  const port = intEnv(env.BRIDGE_PORT, 18780);
+  const port = portEnv(env.BRIDGE_PORT, 18780);
   if (!isLoopback(host) && env.BRIDGE_ALLOW_NONLOOPBACK !== '1') {
     throw new Error(`Refusing to bind non-loopback host "${host}". Set BRIDGE_ALLOW_NONLOOPBACK=1 to allow it.`);
   }
   const { server } = createApp({ env });
   server.listen(port, host, () => {
-    console.log(`cli-openai-bridge listening on http://${host}:${port}`);
+    // The bound port, which differs from the requested one for BRIDGE_PORT=0.
+    console.log(`cli-openai-bridge listening on http://${host}:${server.address().port}`);
   });
   return server;
 }
@@ -216,7 +294,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.error(`cli-openai-bridge failed to start: ${error.message}`);
       process.exit(1);
     });
-    for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => server.close(() => process.exit(0)));
+    // Shutdown: stop accepting, stop the running CLIs (whole process groups), exit.
+    let stopping = false;
+    for (const sig of ['SIGINT', 'SIGTERM']) {
+      process.on(sig, async () => {
+        if (stopping) return;
+        stopping = true;
+        server.close();
+        await terminateActive();
+        process.exit(0);
+      });
+    }
   } catch (error) {
     console.error(error.message);
     process.exit(1);

@@ -154,7 +154,7 @@ async function cmdPrompt(opts, prompt) {
     } catch (e) { process.stderr.write("gemini-web: could not write usage log: " + e.message + "\n"); }
     if (ok) {
       if (opts.json) {
-        process.stdout.write(JSON.stringify({ prompt, model: mode.active || opts.model || "default", response, durationMs, timestamp, sessionUrl: oneShotSession.sessionUrl, ...(oneShotSession.session ? { session: oneShotSession.session } : {}) }, null, 2) + "\n");
+        process.stdout.write(JSON.stringify({ prompt, model: mode.active || opts.model || "default", activeMode: mode.active || null, response, durationMs, timestamp, sessionUrl: oneShotSession.sessionUrl, ...(oneShotSession.session ? { session: oneShotSession.session } : {}) }, null, 2) + "\n");
       } else {
         process.stdout.write(response + "\n");
       }
@@ -172,8 +172,9 @@ async function cmdPromptViaDaemon(opts, prompt, files) {
     throw Object.assign(new Error(e.message), { code: e.code, notSignedIn: e.notSignedIn });
   }
   if (opts.json) {
-    process.stdout.write(JSON.stringify({ prompt, model: res.model, response: res.response, durationMs: res.durationMs, timestamp: res.timestamp, sessionUrl: res.sessionUrl || null, ...(res.session ? { session: res.session } : {}) }, null, 2) + "\n");
-   } else {
+    // activeMode is null when the page label could not be read, and also when an older daemon did not report it.
+    process.stdout.write(JSON.stringify({ prompt, model: res.model, activeMode: res.activeMode || null, response: res.response, durationMs: res.durationMs, timestamp: res.timestamp, sessionUrl: res.sessionUrl || null, ...(res.session ? { session: res.session } : {}) }, null, 2) + "\n");
+  } else {
     process.stdout.write(res.response + "\n");
   }
   return 0;

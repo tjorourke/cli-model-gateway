@@ -61,7 +61,7 @@ export async function launchProfile({ headed }) {
       throw new Error("The browser profile " + PROFILE_DIR + " is already open in another gemini-web or Chrome window. Close it and try again.");
     }
     if (/Executable doesn't exist/i.test(msg)) {
-      throw new Error("No browser found. Install Google Chrome, or run 'npx playwright install chromium' in ~/code/gemini-web-cli.");
+      throw new Error("No browser found. Install Google Chrome, or run 'npx playwright install chromium' in ~/code/cli-model-gateway/gemini-web.");
     }
     throw new Error("Could not launch the browser: " + msg);
   }
