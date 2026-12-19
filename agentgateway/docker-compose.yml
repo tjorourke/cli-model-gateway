@@ -1,0 +1,20 @@
+# Render and install with scripts/deploy-orbstack.sh from the checkout.
+name: subscription-model-gateway
+services:
+  agentgateway:
+    image: us-docker.pkg.dev/solo-public/enterprise-agentgateway/agentgateway-enterprise:2026.12.2
+    restart: unless-stopped
+    # Match the owner of the private 0600 runtime config and SQLite files.
+    user: "${AGW_UID:?run deploy-orbstack.sh}:${AGW_GID:?run deploy-orbstack.sh}"
+    env_file:
+      - ${HOME}/.config/agentgateway/env
+    command: ["-f", "/gateway/.config/agentgateway/run/container.yaml"]
+    volumes:
+      - ${HOME}/.config/agentgateway:/gateway/.config/agentgateway
+      - ${HOME}/.config/agentgateway/plugins:/plugins:ro
+      - ./costs-local-zero.json:/repo/agentgateway/costs-local-zero.json:ro
+    ports:
+      - "127.0.0.1:18790:18790"
+      - "127.0.0.1:18791:18791"
+      - "127.0.0.1:15000:15000"
+      - "127.0.0.1:15020:15020"

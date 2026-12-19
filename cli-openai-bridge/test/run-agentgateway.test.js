@@ -68,7 +68,10 @@ function renderVertex(text, { claude, gemini, region } = {}) {
 
 /** What the rendered form of a repository config must be for the given HOME and Vertex settings. */
 const rendered = (source, home, vertex) =>
-  renderVertex(readFileSync(source, 'utf8').replaceAll('__HOME__', () => home).replaceAll('__REPO_DIR__', () => REPO), vertex);
+  renderVertex(readFileSync(source, 'utf8')
+    .replace(/^    # BEGIN subscription-router\n[^]*?^    # END subscription-router\n/m, '')
+    .replaceAll('__BRIDGE_HOST__', '127.0.0.1').replaceAll('__BIND_ADDRESS__', '127.0.0.1')
+    .replaceAll('__HOME__', () => home).replaceAll('__REPO_DIR__', () => REPO), vertex);
 
 /** The failover targets of a virtual model in a config text, in file order. */
 function targetsIn(text, name) {
@@ -593,7 +596,7 @@ describe('agentgateway configs', () => {
       ), name);
     }
     for (const name of ['grok-web-expert', 'grok-web-fast']) {
-      assert.match(text, new RegExp(`- name: ${name}\\n\\s+visibility: internal\\n[^]*?model: ${name}\\n\\s+baseUrl: http://127\\.0\\.0\\.1:18780/grok/v1\\n`));
+      assert.match(text, new RegExp(`- name: ${name}\\n\\s+visibility: internal\\n[^]*?model: ${name}\\n\\s+baseUrl: http://__BRIDGE_HOST__:18780/grok/v1\\n`));
     }
     // Each Claude profile model points at its bridge profile path, with the tier's Claude model.
     for (const [name, model, profile] of [
@@ -601,7 +604,7 @@ describe('agentgateway configs', () => {
       ['claude-secondary-opus', 'claude-opus', 'secondary'], ['claude-secondary-sonnet', 'claude-sonnet', 'secondary'],
       ['claude-primary-fable', 'claude-fable-5-2', 'primary'], ['claude-secondary-fable', 'claude-fable-5-2', 'secondary'],
     ]) {
-      assert.match(text, new RegExp(`- name: ${name}\\n\\s+visibility: internal\\n[^]*?model: ${model}\\n\\s+baseUrl: http://127\\.0\\.0\\.1:18780/claude/${profile}/v1\\n`), name);
+      assert.match(text, new RegExp(`- name: ${name}\\n\\s+visibility: internal\\n[^]*?model: ${model}\\n\\s+baseUrl: http://__BRIDGE_HOST__:18780/claude/${profile}/v1\\n`), name);
     }
     // Two attempts per priority for a cold cascade through all eight of the longest tier (low).
     const attempts = Number(/retry:\n\s+attempts: (\d+)/.exec(text)[1]);
@@ -692,4 +695,36 @@ describe('repository files are generic', () => {
     const settings = (file) => read(file).split('\n').map((line) => line.replace(/\s*#.*$/, '')).filter((line) => line.trim() !== '').join('\n');
     assert.equal(settings('agentgateway/agentgateway.example.yaml'), settings('agentgateway/agentgateway.yaml'));
   });
+});
+
+test('container rendering enables the early LLM plugin and uses only mounted paths', () => {
+  const target = path.join(TMP, 'container.yaml');
+  const library = '/plugins/libagw_plugin_subscription_router.so';
+  const env = { PATH: process.env.PATH, HOME: TMP, AGW_PLUGIN_SO: library };
+  const result = spawnSync('bash', [SCRIPT, '--render-container', target], { env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const text = readFileSync(target, 'utf8');
+  assert.doesNotMatch(text, /__[A-Z_]+__|provider: openrouter/);
+  assert.match(text, /llm:\n  gateways:\n    - cli\n\n  policies:\n(?:    #.*\n)*    plugins:\n      - name: subscription-router/);
+  assert.ok(text.includes(`plugin: '${library}'\n        order: early`));
+  assert.match(text, /quotaStatusUrl: http:\/\/host\.docker\.internal:18780\/claude\/profiles\/status/);
+  assert.match(text, /alertWebhookUrlEnv: SUBSCRIPTION_ROUTER_ALERT_WEBHOOK/);
+  assert.equal(text.match(/bindAddress: 0\.0\.0\.0/g)?.length, 2);
+  assert.match(text, /adminAddr: "0\.0\.0\.0:15000"/);
+  assert.match(text, /statsAddr: "0\.0\.0\.0:15020"/);
+  assert.equal(text.match(/baseUrl: http:\/\/host\.docker\.internal:18780/g)?.length, 15);
+  for (const file of ['quota-state.json', 'alert-state.json', 'data.db']) {
+    assert.ok(text.includes(`/gateway/.config/agentgateway/${file}`));
+  }
+  assert.ok(text.includes('/repo/agentgateway/costs-local-zero.json'));
+  assert.equal(statSync(target).mode & 0o777, 0o600);
+});
+
+test('native rendering stays on loopback and skips unsigned libraries on Darwin', () => {
+  const result = run(undefined, { env: { AGW_PLUGIN_SO: '/plugins/test.so', BIND_ADDRESS: '0.0.0.0' } });
+  assert.equal(result.status, 0, result.stderr);
+  const text = readFileSync(result.runtime, 'utf8');
+  assert.equal(text.match(/bindAddress: 127\.0\.0\.1/g)?.length, 2);
+  assert.equal(text.includes('    plugins:'), process.platform !== 'darwin');
+  assert.doesNotMatch(text, /__[A-Z_]+__/);
 });

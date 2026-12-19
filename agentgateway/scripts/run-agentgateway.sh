@@ -16,6 +16,13 @@
 #   run-agentgateway.sh --render-only <file>   render the chosen config into <file> and exit
 set -euo pipefail
 
+#   run-agentgateway.sh --render-container <file>   render for the Linux Compose service
+container=false
+if [ "${1:-}" = "--render-container" ]; then
+  container=true
+  shift
+  set -- --render-only "$@"
+fi
 render_only=""
 if [ "${1:-}" = "--render-only" ]; then
   [ -n "${2:-}" ] || { echo "run-agentgateway.sh: --render-only needs an output file" >&2; exit 2; }
@@ -39,7 +46,7 @@ repo_dir="$(cd "$config_dir/.." && pwd)"
 # env file wins over the environment, including an empty one (KEY=), which switches
 # that setting off.
 env_file="$HOME/.config/agentgateway/env"
-allowed_keys="ENTERPRISE_AGENTGATEWAY_LICENSE_KEY OPENROUTER_API_KEY VERTEX_CLAUDE_PROJECT VERTEX_GEMINI_PROJECT VERTEX_REGION"
+allowed_keys="ENTERPRISE_AGENTGATEWAY_LICENSE_KEY OPENROUTER_API_KEY SUBSCRIPTION_ROUTER_ALERT_WEBHOOK VERTEX_CLAUDE_PROJECT VERTEX_GEMINI_PROJECT VERTEX_REGION"
 
 refuse() {
   echo "run-agentgateway.sh: refusing to use $env_file: $1" >&2
@@ -47,7 +54,7 @@ refuse() {
 }
 
 file_mode() {
-  stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"
+  if [[ "$OSTYPE" == darwin* ]]; then stat -f '%Lp' "$1"; else stat -c '%a' "$1"; fi
 }
 
 load_env_file() {
@@ -253,9 +260,34 @@ render_config() {
   local source="$1" target="$2" text partial
   [ -f "$source" ] || { echo "run-agentgateway.sh: config file not found: $source" >&2; exit 1; }
   [ -r "$source" ] || { echo "run-agentgateway.sh: config file is not readable: $source" >&2; exit 1; }
-  text="$(<"$source")"
-  replace_literal "$text" "__HOME__" "$HOME"
-  replace_literal "$REPLY" "__REPO_DIR__" "$repo_dir"
+  local runtime_home="$HOME" runtime_repo="$repo_dir" plugin="${AGW_PLUGIN_SO:-}"
+  local bind_address=127.0.0.1 bridge_host="${BRIDGE_HOST:-127.0.0.1}"
+  if "$container"; then
+    runtime_home=/gateway
+    runtime_repo=/repo
+    bind_address="${BIND_ADDRESS:-0.0.0.0}"
+    bridge_host="${BRIDGE_HOST:-host.docker.internal}"
+  elif [[ "$OSTYPE" == darwin* ]]; then
+    plugin=""
+  fi
+  if [[ ! "$bridge_host" =~ ^[a-zA-Z0-9._-]+$ || ! "$bind_address" =~ ^[0-9.]+$ ]]; then
+    echo "Invalid bridge host or bind address" >&2
+    exit 1
+  fi
+  if [[ -z "$plugin" ]]; then
+    text="$(sed '/^    # BEGIN subscription-router$/,/^    # END subscription-router$/d' "$source")"
+  else
+    if [[ "$plugin" != /* || "$plugin" == *[[:cntrl:]]* || "$plugin" == *"'"* ]]; then
+      echo "AGW_PLUGIN_SO must be an absolute path without quotes or control characters" >&2
+      exit 1
+    fi
+    text="$(<"$source")"
+  fi
+  replace_literal "$text" "__PLUGIN_SO__" "$plugin"
+  replace_literal "$REPLY" "__BRIDGE_HOST__" "$bridge_host"
+  replace_literal "$REPLY" "__BIND_ADDRESS__" "$bind_address"
+  replace_literal "$REPLY" "__HOME__" "$runtime_home"
+  replace_literal "$REPLY" "__REPO_DIR__" "$runtime_repo"
   render_vertex "$REPLY" "$source"
   partial="$target.partial.$$"
   printf '%s\n' "$REPLY" > "$partial"

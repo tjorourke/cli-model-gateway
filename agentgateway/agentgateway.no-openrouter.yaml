@@ -95,10 +95,10 @@
 #     from the LLM proxy gateway (127.0.0.1:18790).
 #   - No rate limits here on purpose.
 
-# Admin and stats listeners stay on loopback so nothing listens on all interfaces.
+# Native listeners use loopback. Compose publishes the container ports on loopback only.
 config:
-  adminAddr: "127.0.0.1:15000"
-  statsAddr: "127.0.0.1:15020"
+  adminAddr: "__BIND_ADDRESS__:15000"
+  statsAddr: "__BIND_ADDRESS__:15020"
   # SQLite store for the UI's Analytics and Logs. The run script creates the directory.
   database:
     url: sqlite://__HOME__/.config/agentgateway/data.db
@@ -109,11 +109,11 @@ config:
 
 gateways:
   cli:
-    bindAddress: 127.0.0.1
+    bindAddress: __BIND_ADDRESS__
     port: 18790
   # Dedicated gateway for the enterprise UI.
   ui:
-    bindAddress: 127.0.0.1
+    bindAddress: __BIND_ADDRESS__
     port: 18791
 
 ui:
@@ -125,6 +125,28 @@ llm:
     - cli
 
   policies:
+    # BEGIN subscription-router
+    # Enabled with AGW_PLUGIN_SO on Linux. Native macOS skips this block.
+    plugins:
+      - name: subscription-router
+        plugin: '__PLUGIN_SO__'
+        order: early
+        config:
+          maxBodyBytes: 2097152
+          quotaStatusUrl: http://__BRIDGE_HOST__:18780/claude/profiles/status
+          quotaTtlSeconds: 30
+          quotaFile: __HOME__/.config/agentgateway/quota-state.json
+          # Gate the whole tier only when both Claude profiles are exhausted.
+          # Remove a mapping to keep non-Claude fallbacks available on that tier.
+          modelProfiles:
+            super-high: [primary, secondary]
+            high: [primary, secondary]
+            medium: [primary, secondary]
+            low: [primary, secondary]
+          alertStateFile: __HOME__/.config/agentgateway/alert-state.json
+          alertWebhookUrlEnv: SUBSCRIPTION_ROUTER_ALERT_WEBHOOK
+          alertCooldownSeconds: 0
+    # END subscription-router
     retry:
       attempts: 15
       codes: [429, 500, 502, 503, 504]
@@ -145,7 +167,7 @@ llm:
             - type: completions
       params:
         model: gemini-carbon
-        baseUrl: http://127.0.0.1:18780/gemini/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/gemini/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -160,7 +182,7 @@ llm:
             - type: completions
       params:
         model: gemini-neon
-        baseUrl: http://127.0.0.1:18780/gemini/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/gemini/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -175,7 +197,7 @@ llm:
             - type: completions
       params:
         model: gemini-hydrogen
-        baseUrl: http://127.0.0.1:18780/gemini/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/gemini/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -191,7 +213,7 @@ llm:
             - type: completions
       params:
         model: claude-opus
-        baseUrl: http://127.0.0.1:18780/claude/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -206,7 +228,7 @@ llm:
             - type: completions
       params:
         model: claude-sonnet
-        baseUrl: http://127.0.0.1:18780/claude/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -221,7 +243,7 @@ llm:
             - type: completions
       params:
         model: claude-fable
-        baseUrl: http://127.0.0.1:18780/claude/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -237,7 +259,7 @@ llm:
             - type: completions
       params:
         model: claude-opus
-        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/primary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -252,7 +274,7 @@ llm:
             - type: completions
       params:
         model: claude-sonnet
-        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/primary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -267,7 +289,7 @@ llm:
             - type: completions
       params:
         model: claude-fable-5-2
-        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/primary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -283,7 +305,7 @@ llm:
             - type: completions
       params:
         model: claude-opus
-        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/secondary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -298,7 +320,7 @@ llm:
             - type: completions
       params:
         model: claude-sonnet
-        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/secondary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -313,7 +335,7 @@ llm:
             - type: completions
       params:
         model: claude-fable-5-2
-        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/claude/secondary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -329,7 +351,7 @@ llm:
             - type: completions
       params:
         model: codex-astra
-        baseUrl: http://127.0.0.1:18780/codex/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/codex/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -345,7 +367,7 @@ llm:
             - type: completions
       params:
         model: grok-web-expert
-        baseUrl: http://127.0.0.1:18780/grok/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/grok/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -360,7 +382,7 @@ llm:
             - type: completions
       params:
         model: grok-web-fast
-        baseUrl: http://127.0.0.1:18780/grok/v1
+        baseUrl: http://__BRIDGE_HOST__:18780/grok/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
