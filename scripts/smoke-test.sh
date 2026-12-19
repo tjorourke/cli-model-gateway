@@ -245,13 +245,13 @@ if [ "$code" != "200" ]; then
   fail "GET $gateway/v1/models: HTTP $code"
 elif missing="$(node -e '
     const ids = (JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).data || []).map((m) => m.id);
-    const missing = ["high", "medium", "low", "grok"].filter((id) => !ids.includes(id));
+    const missing = ["super-high", "high", "medium", "low", "grok"].filter((id) => !ids.includes(id));
     process.stdout.write(missing.join(", "));
     process.exit(missing.length ? 1 : 0);
   ' "$body" 2>/dev/null)"; then
-  pass "GET $gateway/v1/models: lists high, medium, low, grok"
+  pass "GET $gateway/v1/models: lists super-high, high, medium, low, grok"
 else
-  fail "GET $gateway/v1/models: missing ${missing:-high, medium, low, grok (unreadable answer)}"
+  fail "GET $gateway/v1/models: missing ${missing:-super-high, high, medium, low, grok (unreadable answer)}"
 fi
 
 echo

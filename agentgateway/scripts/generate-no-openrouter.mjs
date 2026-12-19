@@ -4,7 +4,9 @@
 // point at them. run-agentgateway.sh uses the result when OPENROUTER_API_KEY is not set.
 // The grok-web models are local (cli-openai-bridge), so they stay: each tier then ends
 // codex-astra -> grok-web-expert, and the "grok" alias keeps grok-web-expert as its only
-// target. The remaining targets keep their priority numbers; only their order matters.
+// target. The optional Vertex models and targets stay too, with their placeholders:
+// run-agentgateway.sh fills them in or removes them when it renders the runtime file.
+// The remaining targets keep their priority numbers; only their order matters.
 //
 //   node agentgateway/scripts/generate-no-openrouter.mjs           write the file
 //   node agentgateway/scripts/generate-no-openrouter.mjs --check   exit 1 if it is out of date
@@ -22,8 +24,10 @@ const TARGET = fileURLToPath(new URL('../agentgateway.no-openrouter.yaml', impor
 const NOTICE = [
   '# GENERATED FILE, DO NOT EDIT. Source: agentgateway.yaml, generator:',
   '# agentgateway/scripts/generate-no-openrouter.mjs. This variant has no OpenRouter',
-  '# models (or-high, or-medium, or-low, or-grok, image) and no OpenRouter failover targets,',
-  '# so nothing is ever sent to OpenRouter: the tiers end codex-astra -> grok-web-expert and',
+  '# models (or-high, or-medium, or-low, or-super-high-fable, or-super-high-gemini, or-grok,',
+  '# image) and no OpenRouter failover targets,',
+  '# so nothing is ever sent to OpenRouter: the tiers end codex-astra -> grok-web-expert (with',
+  '# the optional Vertex models in between when a Vertex project is set) and',
   '# the grok alias routes to grok-web-expert only. run-agentgateway.sh uses it when',
   '# OPENROUTER_API_KEY is not set. Remarks about OpenRouter in the comments below',
   '# describe agentgateway.yaml and do not apply here.',
@@ -70,7 +74,7 @@ export function generate(source) {
     if (!body) throw new Error(`virtual model "${name}" was not found`);
     return [...body.matchAll(/- model: (\S+)/g)].map((match) => match[1]);
   };
-  for (const tier of ['high', 'medium', 'low']) {
+  for (const tier of ['super-high', 'high', 'medium', 'low']) {
     if (targetsOf(tier).at(-1) !== 'grok-web-expert') throw new Error(`tier "${tier}" must end with grok-web-expert`);
   }
   if (targetsOf('grok').join() !== 'grok-web-expert') throw new Error('the grok alias must route to grok-web-expert only');

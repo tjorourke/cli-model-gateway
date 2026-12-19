@@ -45,11 +45,12 @@ Model names are case-insensitive.
 | `claude-opus` | `claude -p --model opus --output-format json --tools "" --no-session-persistence` |
 | `claude-sonnet` | as above with `--model sonnet` |
 | `claude-fable` | as above with `--model fable` |
+| `claude-fable-5-2` | as above with `--model claude-fable-5-2` (a fixed model ID, used by the gateway's `super-high` tier) |
 | `codex-astra` | `codex exec --skip-git-repo-check --ephemeral -s read-only -m gpt-6.3-astra -o <tmpfile> -` |
 | `grok-web-expert` | `grok-web --model Expert --json` |
 | `grok-web-fast` | `grok-web --model Fast --json` |
 
-Tier aliases: `high`, `medium` and `low`.
+Tier aliases: `high`, `medium` and `low`. `super-high` is a tier of the gateway only, not a bridge alias: the gateway sends it to the bridge as `claude-fable-5-2`.
 
 | Path | `high` | `medium` | `low` | model missing or `*` |
 | --- | --- | --- | --- | --- |
@@ -177,20 +178,21 @@ Clients ask for a tier instead of a bridge model:
 
 | Alias | Tried in order |
 | --- | --- |
-| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
-| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
-| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `super-high` | `claude-primary-fable`, `claude-secondary-fable` (both Claude Fable, `claude-fable-5-2`), `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-fable-5.2` (`or-super-high-fable`), OpenRouter `google/gemini-4-carbon` (`or-super-high-gemini`), `grok-web-expert` |
+| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
+| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-sonnet-5` (`vertex-sonnet`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-haiku-4-5` (`vertex-haiku`, optional), Vertex `google/gemini-2.5-flash` (`vertex-gemini-flash`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
 | `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
 
-Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 600 seconds (`consecutiveFailures: 1`; the same as the request timeout, so a failed target is not tried again within one request), and the retry policy (11 retries after the first attempt, on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all six even if each target takes two attempts before it is evicted. The backend timeout is 150 seconds per attempt, above the bridge's 120 second `BRIDGE_TIMEOUT_MS`, and the request timeout is 600 seconds across all retries. The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
+Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 600 seconds (`consecutiveFailures: 1`; the same as the request timeout, so a failed target is not tried again within one request), and the retry policy (15 retries after the first attempt, on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all eight targets of the longest tier (`low`) even if each target takes two attempts before it is evicted. The backend timeout is 150 seconds per attempt, above the bridge's 120 second `BRIDGE_TIMEOUT_MS`, and the request timeout is 600 seconds across all retries. The Vertex AI targets are optional: `run-agentgateway.sh` leaves them out unless `VERTEX_CLAUDE_PROJECT` or `VERTEX_GEMINI_PROJECT` is set (see the README in the repository root). The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
 
-`grok` asks for Grok explicitly: `grok-web-expert` first, then OpenRouter `x-ai/grok-4.7` (the internal model `or-grok`). One more model can be requested directly and goes straight to OpenRouter: `image` (`google/gemini-nano-banana-3`). The bridge models themselves are internal, so they are reachable only through the aliases. `claude-primary-*` and `claude-secondary-*` send `claude-opus` or `claude-sonnet` to the bridge's `/claude/primary/v1` and `/claude/secondary/v1` profile paths; the older `claude-opus`, `claude-sonnet` and `claude-fable` entries (path `/claude/v1`, the first profile) are still defined but no tier uses them.
+`grok` asks for Grok explicitly: `grok-web-expert` first, then OpenRouter `x-ai/grok-4.7` (the internal model `or-grok`). One more model can be requested directly and goes straight to OpenRouter: `image` (`google/gemini-nano-banana-3`). The bridge models themselves are internal, so they are reachable only through the aliases. `super-high` is the flagship tier for planning, hard debugging and review: it starts with Claude Fable on both Claude accounts and not with Gemini, while `high` stays on Opus so that everyday requests do not use the Claude Fable allowance. `claude-primary-*` and `claude-secondary-*` send `claude-opus`, `claude-sonnet` or `claude-fable-5-2` to the bridge's `/claude/primary/v1` and `/claude/secondary/v1` profile paths; the older `claude-opus`, `claude-sonnet` and `claude-fable` entries (path `/claude/v1`, the first profile) are still defined but no tier uses them.
 
 The OpenRouter models read `OPENROUTER_API_KEY` from the environment of the agentgateway process. The bridge needs no key. Rate limits are not set in this file.
 
 `../agentgateway/agentgateway.no-openrouter.yaml` is the same configuration without the OpenRouter models and failover targets: the tiers end `codex-astra`, `grok-web-expert`, and `grok` routes to `grok-web-expert` only. It is generated by `node ../agentgateway/scripts/generate-no-openrouter.mjs` (`--check` reports whether it is up to date) and is used when no OpenRouter key is configured.
 
-Both files set `config.modelCatalog` to `../agentgateway/costs-local-zero.json` (as `__REPO_DIR__/agentgateway/costs-local-zero.json`), an overlay on the built-in cost catalog that gives the bridge models (including the four Claude profile models), under provider `custom`, input and output rates of 0.
+Both files set `config.modelCatalog` to `../agentgateway/costs-local-zero.json` (as `__REPO_DIR__/agentgateway/costs-local-zero.json`), an overlay on the built-in cost catalog that gives the bridge models (including the six Claude profile models), under provider `custom`, input and output rates of 0.
 
 The configs use the placeholders `__HOME__` and `__REPO_DIR__` in place of absolute paths, so agentgateway cannot load them as they are. `run-agentgateway.sh` renders the chosen config and starts agentgateway with the result:
 

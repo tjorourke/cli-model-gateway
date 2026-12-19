@@ -19,15 +19,25 @@
 # because of the or-* and image models. Remove those models and their failover targets
 # to run without it.
 #
+# Vertex AI (optional): the vertex-* models take their project and region from
+# VERTEX_CLAUDE_PROJECT, VERTEX_GEMINI_PROJECT and VERTEX_REGION (default global), which
+# run-agentgateway.sh fills in. When a project variable is unset, the script removes
+# the models that use it and their failover targets. Vertex authenticates with Google
+# Application Default Credentials (gcloud auth application-default login).
+#
 # Layout:
 #   - gateways: the OpenAI-compatible proxy on 127.0.0.1:18790 and the UI on
 #     127.0.0.1:18791, both on loopback only.
 #   - llm.models: one internal model per backend. The custom-provider models call
 #     cli-openai-bridge on 127.0.0.1:18780, which needs no API key.
-#   - llm.virtualModels: the aliases that clients request (high, medium, low, grok),
-#     each with failover targets tried from priority 0 upwards.
+#   - llm.virtualModels: the aliases that clients request (super-high, high, medium,
+#     low, grok), each with failover targets tried from priority 0 upwards. super-high
+#     is the flagship tier: Claude Fable on both Claude accounts first (the bridge model
+#     claude-fable-5-2), then codex-astra, vertex-opus, OpenRouter and grok-web. high
+#     stays on Opus, so everyday work does not use the Fable allowance.
 #   - A 429 or 5xx evicts a target for 600s, the same as requestTimeout, and the retry
-#     policy moves the request to the next priority.
+#     policy moves the request to the next priority. retry.attempts is 15: two
+#     attempts for each of the 8 priorities of the longest tier (low).
 
 # Admin and stats listeners stay on loopback so nothing listens on all interfaces.
 config:
@@ -62,7 +72,7 @@ llm:
 
   policies:
     retry:
-      attempts: 11
+      attempts: 15
       codes: [429, 500, 502, 503, 504]
     # Timeout hierarchy: the bridge stops a CLI after 120s (BRIDGE_TIMEOUT_MS) and
     # answers 503, each backend attempt may take 150s, and the whole request,
@@ -197,6 +207,21 @@ llm:
           duration: 600s
           consecutiveFailures: 1
 
+    - name: claude-primary-fable
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-fable-5-2
+        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
     # --- cli-openai-bridge: Claude CLI, profile "secondary" -------------------------
     - name: claude-secondary-opus
       visibility: internal
@@ -221,6 +246,21 @@ llm:
             - type: completions
       params:
         model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-secondary-fable
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-fable-5-2
         baseUrl: http://127.0.0.1:18780/claude/secondary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -275,7 +315,76 @@ llm:
           duration: 600s
           consecutiveFailures: 1
 
-    # --- OpenRouter overflow (internal, after the CLIs and before grok-web) --
+    # --- Google Vertex AI (optional, after the subscriptions, before OpenRouter) ---
+    # Claude on Vertex, kept only when VERTEX_CLAUDE_PROJECT is set (see env.example).
+    # auth.gcp.type accessToken uses Google Application Default Credentials.
+    - name: vertex-opus
+      visibility: internal
+      provider: vertex
+      params:
+        model: claude-opus-5-5
+        vertexProject: __VERTEX_CLAUDE_PROJECT__
+        vertexRegion: __VERTEX_REGION__
+      auth:
+        gcp:
+          type: accessToken
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: vertex-sonnet
+      visibility: internal
+      provider: vertex
+      params:
+        model: claude-sonnet-5
+        vertexProject: __VERTEX_CLAUDE_PROJECT__
+        vertexRegion: __VERTEX_REGION__
+      auth:
+        gcp:
+          type: accessToken
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: vertex-haiku
+      visibility: internal
+      provider: vertex
+      params:
+        model: claude-haiku-4-5
+        vertexProject: __VERTEX_CLAUDE_PROJECT__
+        vertexRegion: __VERTEX_REGION__
+      auth:
+        gcp:
+          type: accessToken
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # Gemini on Vertex (publisher prefix google/), kept only when VERTEX_GEMINI_PROJECT
+    # is set.
+    - name: vertex-gemini-flash
+      visibility: internal
+      provider: vertex
+      params:
+        model: google/gemini-2.5-flash
+        vertexProject: __VERTEX_GEMINI_PROJECT__
+        vertexRegion: __VERTEX_REGION__
+      auth:
+        gcp:
+          type: accessToken
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- OpenRouter overflow (internal, after the CLIs and Vertex, before grok-web) --
     - name: or-high
       visibility: internal
       provider: openrouter
@@ -312,6 +421,31 @@ llm:
           duration: 600s
           consecutiveFailures: 1
 
+    # OpenRouter steps of super-high: Claude Fable, then Gemini.
+    - name: or-super-high-fable
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-fable-5.2
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: or-super-high-gemini
+      visibility: internal
+      provider: openrouter
+      params:
+        model: google/gemini-4-carbon
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
     # Second target of the public "grok" virtual model, behind grok-web-expert.
     - name: or-grok
       visibility: internal
@@ -337,6 +471,28 @@ llm:
   # failover targets are concrete llm.models entries, lower priority first. Change the
   # priority numbers to change the order in which the backends are tried.
   virtualModels:
+    # Flagship tier, requested explicitly: Claude Fable first, on both Claude accounts.
+    # It does not start with gemini-web. high stays on Opus, so everyday work does not
+    # use the Fable allowance.
+    - name: super-high
+      routing:
+        failover:
+          targets:
+            - model: claude-primary-fable
+              priority: 0
+            - model: claude-secondary-fable
+              priority: 1
+            - model: codex-astra
+              priority: 2
+            - model: vertex-opus
+              priority: 3
+            - model: or-super-high-fable
+              priority: 4
+            - model: or-super-high-gemini
+              priority: 5
+            - model: grok-web-expert
+              priority: 6
+
     - name: high
       routing:
         failover:
@@ -349,10 +505,12 @@ llm:
               priority: 2
             - model: codex-astra
               priority: 3
-            - model: or-high
+            - model: vertex-opus
               priority: 4
-            - model: grok-web-expert
+            - model: or-high
               priority: 5
+            - model: grok-web-expert
+              priority: 6
 
     - name: medium
       routing:
@@ -366,10 +524,12 @@ llm:
               priority: 2
             - model: codex-astra
               priority: 3
-            - model: or-medium
+            - model: vertex-sonnet
               priority: 4
-            - model: grok-web-expert
+            - model: or-medium
               priority: 5
+            - model: grok-web-expert
+              priority: 6
 
     - name: low
       routing:
@@ -383,10 +543,14 @@ llm:
               priority: 2
             - model: codex-astra
               priority: 3
-            - model: or-low
+            - model: vertex-haiku
               priority: 4
-            - model: grok-web-expert
+            - model: vertex-gemini-flash
               priority: 5
+            - model: or-low
+              priority: 6
+            - model: grok-web-expert
+              priority: 7
 
     # Explicit Grok: grok.com through grok-web first, OpenRouter as the fallback.
     - name: grok

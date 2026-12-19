@@ -38,6 +38,24 @@
             "output": "0"
           }
         },
+        "claude-fable-5-2": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
+        },
+        "claude-primary-fable": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
+        },
+        "claude-secondary-fable": {
+          "rates": {
+            "input": "0",
+            "output": "0"
+          }
+        },
         "claude-primary-opus": {
           "rates": {
             "input": "0",

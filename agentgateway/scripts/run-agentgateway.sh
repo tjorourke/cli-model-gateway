@@ -6,6 +6,12 @@
 # of absolute paths. This script renders the chosen config into a private runtime file
 # with the real paths and passes that file to agentgateway.
 #
+# Google Vertex AI is optional. The configs name the Vertex project and region with
+# three more placeholders, filled in from VERTEX_CLAUDE_PROJECT, VERTEX_GEMINI_PROJECT
+# and VERTEX_REGION (default: global). When a project variable is unset or empty, the
+# models that use its placeholder and the failover targets that point at them are left
+# out of the runtime file.
+#
 #   run-agentgateway.sh                        render, then start agentgateway
 #   run-agentgateway.sh --render-only <file>   render the chosen config into <file> and exit
 set -euo pipefail
@@ -27,10 +33,13 @@ config_dir="$(cd "$script_dir/.." && pwd)"
 repo_dir="$(cd "$config_dir/.." && pwd)"
 
 # Secrets file. Supplies ENTERPRISE_AGENTGATEWAY_LICENSE_KEY and, optionally,
-# OPENROUTER_API_KEY. It is parsed as data and never executed: only KEY=VALUE lines
-# for the keys below are used, and nothing from it is ever printed.
+# OPENROUTER_API_KEY and the Vertex settings. It is parsed as data and never executed:
+# only KEY=VALUE lines for the keys below are used, and nothing from it is ever printed.
+# The Vertex settings may also come from the environment of this script. A line in the
+# env file wins over the environment, including an empty one (KEY=), which switches
+# that setting off.
 env_file="$HOME/.config/agentgateway/env"
-allowed_keys="ENTERPRISE_AGENTGATEWAY_LICENSE_KEY OPENROUTER_API_KEY"
+allowed_keys="ENTERPRISE_AGENTGATEWAY_LICENSE_KEY OPENROUTER_API_KEY VERTEX_CLAUDE_PROJECT VERTEX_GEMINI_PROJECT VERTEX_REGION"
 
 refuse() {
   echo "run-agentgateway.sh: refusing to use $env_file: $1" >&2
@@ -89,6 +98,25 @@ else
   default_config="$config_dir/agentgateway.yaml"
 fi
 
+# The Vertex project and region values are written into the YAML, so only letters,
+# digits and . _ : - are allowed. Anything else is refused, and the value is not printed.
+check_vertex_value() {
+  local name="$1" value="${!1:-}" LC_ALL=C
+  if [ -z "$value" ]; then
+    unset "$name"
+    return 0
+  fi
+  case "$value" in
+    *[!A-Za-z0-9._:-]*)
+      echo "run-agentgateway.sh: $name may only contain letters, digits and . _ : - (the value is not shown); refusing to render the config" >&2
+      exit 1
+      ;;
+  esac
+}
+check_vertex_value VERTEX_CLAUDE_PROJECT
+check_vertex_value VERTEX_GEMINI_PROJECT
+check_vertex_value VERTEX_REGION
+
 # replace_literal <text> <search> <replacement>: sets REPLY to <text> with every <search>
 # replaced. Everything is taken literally, so a path may contain &, | or a backslash
 # (no sed, and no pattern substitution whose replacement rules differ between bash versions).
@@ -101,9 +129,126 @@ replace_literal() {
   REPLY="$out$rest"
 }
 
+# remove_models_using <text> <placeholder> <config file>: sets REPLY to <text> without
+# the llm.models entries that use <placeholder>, and without the failover targets that
+# point at those models. A text that does not use the placeholder comes out unchanged.
+# The config is handled as text. It relies on the layout of the configs in this
+# repository: entries of llm.models are separated by blank lines, and a failover target
+# is a "- model: <name>" line followed by its "priority:" line. Comment lines directly
+# above a removed entry go with it. A config that uses the placeholder in any other
+# layout is refused.
+remove_models_using() {
+  local text="$1" marker="$2" file="$3" nl=$'\n'
+  local line code out="" block="" name="" names=" " count=0 uses=0 skip=0 need_target=0
+  local blank_re='^[[:space:]]*$'
+  local name_re='^[[:space:]]+-[[:space:]]+name:[[:space:]]*([^[:space:]]+)[[:space:]]*$'
+  local target_re='^[[:space:]]+-[[:space:]]+model:[[:space:]]*([^[:space:]]+)[[:space:]]*$'
+  local priority_re='^[[:space:]]+priority:'
+  local targets_re='^[[:space:]]*targets:[[:space:]]*$'
+  local value_re=':[[:space:]]*([^[:space:]]+)[[:space:]]*$'
+
+  REPLY="$text"
+  [[ "$text" == *"$marker"* ]] || return 0
+
+  # 1. Drop every blank-line-separated block that uses the placeholder outside a
+  #    comment, together with the blank line that ends it.
+  #    Within a block, lines above the entry stay (for example "models:"), except the
+  #    comment lines directly above it: "before" holds the lines to keep and "comments"
+  #    the comment lines that may still turn out to belong to the entry.
+  local before="" comments=""
+  while IFS= read -r line; do
+    if [[ "$line" =~ $blank_re ]]; then
+      if [ "$uses" = 1 ]; then
+        if [ "$count" != 1 ]; then
+          echo "run-agentgateway.sh: $file: $marker is not inside a single llm.models entry set off by blank lines, so that entry cannot be removed" >&2
+          exit 1
+        fi
+        names+="$name "
+        out+="$before"
+      else
+        out+="$before$comments$block$line$nl"
+      fi
+      before="" comments="" block="" uses=0 count=0
+      continue
+    fi
+    code="${line%%#*}"
+    if [[ "$code" =~ $name_re ]]; then
+      name="${BASH_REMATCH[1]}"
+      count=$((count + 1))
+    fi
+    if [ "$count" = 0 ]; then
+      if [[ "$code" == *"$marker"* ]]; then
+        uses=1 # outside an entry: refused when the block ends
+      elif [[ "$code" =~ $blank_re ]]; then
+        comments+="$line$nl"
+      else
+        before+="$comments$line$nl"
+        comments=""
+      fi
+      continue
+    fi
+    block+="$line$nl"
+    if [[ "$code" == *"$marker"* ]]; then uses=1; fi
+  done <<< "$text$nl"
+  # The placeholder appears in comments only: nothing to remove.
+  [ "$names" != " " ] || return 0
+
+  # 2. Drop the failover targets that point at a removed model, then check the result.
+  text="$out" out=""
+  while IFS= read -r line; do
+    code="${line%%#*}"
+    if [[ "$code" =~ $target_re ]] && [[ "$names" == *" ${BASH_REMATCH[1]} "* ]]; then
+      skip=1
+      continue
+    fi
+    if [ "$skip" = 1 ]; then
+      skip=0
+      if [[ "$code" =~ $priority_re ]]; then continue; fi
+    fi
+    if [[ "$code" =~ $value_re ]] && [[ "$names" == *" ${BASH_REMATCH[1]} "* ]]; then
+      echo "run-agentgateway.sh: $file: a reference to the removed model ${BASH_REMATCH[1]} is left over" >&2
+      exit 1
+    fi
+    if ! [[ "$code" =~ $blank_re ]]; then
+      if [ "$need_target" = 1 ] && ! [[ "$code" =~ $target_re ]]; then
+        echo "run-agentgateway.sh: $file: a virtual model would be left without failover targets" >&2
+        exit 1
+      fi
+      need_target=0
+      if [[ "$code" =~ $targets_re ]]; then need_target=1; fi
+    fi
+    out+="$line$nl"
+  done <<< "$text"
+  if [ "$need_target" = 1 ]; then
+    echo "run-agentgateway.sh: $file: a virtual model would be left without failover targets" >&2
+    exit 1
+  fi
+  while [[ "$out" == *"$nl" ]]; do out="${out%"$nl"}"; done
+  REPLY="$out"
+}
+
+# render_vertex <text> <config file>: sets REPLY to <text> with the Vertex placeholders
+# filled in, or with the Vertex models removed where no project is set.
+render_vertex() {
+  local file="$2"
+  REPLY="$1"
+  if [ -n "${VERTEX_CLAUDE_PROJECT:-}" ]; then
+    replace_literal "$REPLY" "__VERTEX_CLAUDE_PROJECT__" "$VERTEX_CLAUDE_PROJECT"
+  else
+    remove_models_using "$REPLY" "__VERTEX_CLAUDE_PROJECT__" "$file"
+  fi
+  if [ -n "${VERTEX_GEMINI_PROJECT:-}" ]; then
+    replace_literal "$REPLY" "__VERTEX_GEMINI_PROJECT__" "$VERTEX_GEMINI_PROJECT"
+  else
+    remove_models_using "$REPLY" "__VERTEX_GEMINI_PROJECT__" "$file"
+  fi
+  replace_literal "$REPLY" "__VERTEX_REGION__" "${VERTEX_REGION:-global}"
+}
+
 # render_config <source> <target>: writes <source> to <target> (mode 0600) with __HOME__
-# and __REPO_DIR__ replaced. A source without placeholders comes out unchanged. The
-# target is written beside its final name and moved into place, so it is never half-written.
+# and __REPO_DIR__ replaced and the Vertex placeholders handled (render_vertex). A
+# source without placeholders comes out unchanged. The target is written beside its
+# final name and moved into place, so it is never half-written.
 render_config() {
   local source="$1" target="$2" text partial
   [ -f "$source" ] || { echo "run-agentgateway.sh: config file not found: $source" >&2; exit 1; }
@@ -111,6 +256,7 @@ render_config() {
   text="$(<"$source")"
   replace_literal "$text" "__HOME__" "$HOME"
   replace_literal "$REPLY" "__REPO_DIR__" "$repo_dir"
+  render_vertex "$REPLY" "$source"
   partial="$target.partial.$$"
   printf '%s\n' "$REPLY" > "$partial"
   chmod 600 "$partial"

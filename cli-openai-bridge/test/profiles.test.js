@@ -194,13 +194,63 @@ describe('configured profiles', () => {
       assert.equal((await bridge.chat('/claude/v1/chat/completions')).info.configDir, first);
       assert.equal((await bridge.chat('/v1/chat/completions', 'Hello', 'claude-opus')).info.configDir, first);
       const models = await bridge.get('/claude/second-acct/v1/models');
-      assert.deepEqual(models.json.data.map((m) => m.id), ['claude-opus', 'claude-sonnet', 'claude-fable']);
+      assert.deepEqual(models.json.data.map((m) => m.id), ['claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2']);
       assertError(await bridge.chat('/claude/nobody/v1/chat/completions'), 503, 'claude_profile_not_configured');
       assertError(await bridge.chat('/claude/primary/v1/chat/completions'), 503, 'claude_profile_not_configured');
       // Other providers are untouched by profiles.
       assert.equal((await bridge.chat('/gemini/v1/chat/completions')).status, 200);
       assert.equal((await bridge.chat('/codex/v1/chat/completions')).info.configDir, INHERITED_CONFIG_DIR);
       assert.equal(pollCount(first) + pollCount(second), 0, 'ungated profiles are never polled');
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test('claude-fable-5-2 runs claude --model claude-fable-5-2 on every Claude path, in that profile', async () => {
+    const first = configDir();
+    const second = configDir();
+    const file = profilesFile({ profiles: [{ name: 'primary', configDir: first }, { name: 'secondary', configDir: second }] });
+    const bridge = await launch({ file });
+    const args = JSON_ARGS.map((arg) => (arg === 'sonnet' ? 'claude-fable-5-2' : arg));
+    try {
+      for (const [url, dir] of [
+        ['/claude/primary/v1/chat/completions', first],
+        ['/claude/secondary/v1/chat/completions', second],
+        ['/claude/v1/chat/completions', first],
+        ['/v1/chat/completions', first],
+      ]) {
+        const result = await bridge.chat(url, 'Hello', 'claude-fable-5-2');
+        assert.equal(result.status, 200, url);
+        assert.equal(result.json.model, 'claude-fable-5-2');
+        assert.deepEqual(result.info.args, args, url);
+        assert.equal(result.info.configDir, dir, url);
+      }
+      // The older claude-fable entry still passes the "fable" alias.
+      const alias = await bridge.chat('/claude/secondary/v1/chat/completions', 'Hello', 'claude-fable');
+      assert.deepEqual(alias.info.args, JSON_ARGS.map((arg) => (arg === 'sonnet' ? 'fable' : arg)));
+      for (const profile of ['primary', 'secondary']) {
+        const models = await bridge.get(`/claude/${profile}/v1/models`);
+        assert.ok(models.json.data.map((m) => m.id).includes('claude-fable-5-2'), profile);
+      }
+      // It is a Claude model only.
+      assertError(await bridge.chat('/codex/v1/chat/completions', 'Hello', 'claude-fable-5-2'), 400, 'model_provider_mismatch');
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test('a gated profile keeps its gate for claude-fable-5-2', async () => {
+    const open = configDir({ five: 44, seven: 6 });
+    const closed = configDir({ five: 90, seven: 6 });
+    const file = profilesFile({ profiles: [{ name: 'primary', configDir: closed, maxUsagePct: 85 }, { name: 'secondary', configDir: open, maxUsagePct: 85 }] });
+    const bridge = await launch({ file });
+    try {
+      const result = await bridge.chat('/claude/secondary/v1/chat/completions', 'Hello', 'claude-fable-5-2');
+      assert.equal(result.status, 200);
+      assert.deepEqual(result.info.args, STREAM_ARGS.map((arg) => (arg === 'sonnet' ? 'claude-fable-5-2' : arg)));
+      assert.equal(result.info.configDir, open);
+      // A closed gate answers 503, which is what moves super-high on to its next target.
+      assertError(await bridge.chat('/claude/primary/v1/chat/completions', 'Hello', 'claude-fable-5-2'), 503, 'claude_profile_gated');
     } finally {
       await bridge.close();
     }

@@ -61,7 +61,7 @@ const okRun = (extra = {}) => async ({ args }) => ({
 });
 const ALL_MODELS = [
   'gemini-carbon', 'gemini-neon', 'gemini-hydrogen',
-  'claude-opus', 'claude-sonnet', 'claude-fable',
+  'claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2',
   'codex-astra',
   'grok-web-expert', 'grok-web-fast',
 ];
@@ -136,7 +136,7 @@ describe('bridge', () => {
   test('GET /<provider>/v1/models lists only that provider', async () => {
     const ids = async (path) => (await (await app.get(path)).json()).data.map((m) => m.id);
     assert.deepEqual(await ids('/gemini/v1/models'), ['gemini-carbon', 'gemini-neon', 'gemini-hydrogen']);
-    assert.deepEqual(await ids('/claude/v1/models'), ['claude-opus', 'claude-sonnet', 'claude-fable']);
+    assert.deepEqual(await ids('/claude/v1/models'), ['claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2']);
     assert.deepEqual(await ids('/codex/v1/models'), ['codex-astra']);
     assert.deepEqual(await ids('/grok/v1/models'), ['grok-web-expert', 'grok-web-fast']);
   });
@@ -199,7 +199,7 @@ describe('bridge', () => {
   test('every model maps to the right CLI model', async () => {
     const expected = {
       'gemini-carbon': 'carbon', 'gemini-neon': 'neon', 'gemini-hydrogen': 'hydrogen',
-      'claude-opus': 'opus', 'claude-sonnet': 'sonnet', 'claude-fable': 'fable',
+      'claude-opus': 'opus', 'claude-sonnet': 'sonnet', 'claude-fable': 'fable', 'claude-fable-5-2': 'claude-fable-5-2',
       'codex-astra': 'gpt-6.3-astra',
       'grok-web-expert': 'Expert', 'grok-web-fast': 'Fast',
     };
@@ -263,6 +263,15 @@ describe('bridge', () => {
     const { status, info } = await chat(app, '/claude/v1/chat/completions', chatBody('claude-fable'));
     assert.equal(status, 200);
     assert.ok(info.args.includes('fable'));
+    // claude-fable-5-2 passes the pinned model ID, not the "fable" alias.
+    for (const path of ['/claude/v1/chat/completions', '/claude/primary/v1/chat/completions']) {
+      const pinned = await chat(app, path, chatBody('claude-fable-5-2'));
+      assert.equal(pinned.status, 200, path);
+      assert.equal(pinned.json.model, 'claude-fable-5-2');
+      assert.equal(pinned.info.provider, 'claude');
+      assert.equal(pinned.info.args[pinned.info.args.indexOf('--model') + 1], 'claude-fable-5-2');
+      assert.ok(!pinned.info.args.includes('fable'), path);
+    }
   });
 
   test('provider path with another provider\'s model -> 400', async () => {
@@ -1150,6 +1159,12 @@ describe('units', () => {
     assert.throws(() => resolveModel('grok-web-fast', 'codex'), (e) => e.status === 400 && e.code === 'model_provider_mismatch');
     assert.throws(() => resolveModel('grok', 'grok'), (e) => e.status === 404 && e.code === 'model_not_found');
     assert.equal(resolveModel('CLAUDE-Fable'), 'claude-fable');
+    assert.equal(resolveModel('Claude-Fable-5-2'), 'claude-fable-5-2');
+    assert.equal(resolveModel('claude-fable-5-2', 'claude'), 'claude-fable-5-2');
+    assert.throws(() => resolveModel('claude-fable-5-2', 'gemini'), (e) => e.status === 400 && e.code === 'model_provider_mismatch');
+    // super-high is a gateway tier, not a bridge alias.
+    assert.throws(() => resolveModel('super-high'), (e) => e.status === 404 && e.code === 'model_not_found');
+    assert.deepEqual([...parseCaps('claude-fable-5-2=5/5h')], [['claude-fable-5-2', { limit: 5, windowMs: 18_000_000 }]]);
     assert.equal(resolveModel('HIGH'), 'gemini-carbon');
     assert.equal(resolveModel(undefined, 'codex'), 'codex-astra');
     assert.equal(resolveModel('low', 'claude'), 'claude-sonnet');

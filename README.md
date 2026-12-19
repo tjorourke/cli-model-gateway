@@ -2,7 +2,7 @@
 
 **Why.** Most people who pay for several flat-rate AI subscriptions (Google Workspace Gemini, Claude Max or Claude Teams, ChatGPT Plus or Codex, Grok) still pay per token through API keys for their scripts, bots and tools. Meanwhile the monthly subscription allowances go unused, or get used unevenly across accounts.
 
-**What.** subscription-model-gateway is a local model gateway for macOS. It turns the subscription CLIs (`gemini-web`, `claude`, `codex`, `grok-web`) and several isolated accounts into one standard OpenAI-compatible API behind agentgateway (Solo Enterprise or open source). Requests fail over in the order you choose, secondary accounts are capped before they reach overage, and traffic only spills over to pay-per-token APIs such as OpenRouter once the subscriptions are exhausted or unavailable.
+**What.** subscription-model-gateway is a local model gateway for macOS. It turns the subscription CLIs (`gemini-web`, `claude`, `codex`, `grok-web`) and several isolated accounts into one standard OpenAI-compatible API behind agentgateway (Solo Enterprise or open source). Requests fail over in the order you choose, secondary accounts are capped before they reach overage, and traffic only spills over to pay-per-token APIs (optionally Google Vertex AI, then OpenRouter) once the subscriptions are exhausted or unavailable.
 
 The gateway in front of `cli-openai-bridge` can be either Solo Enterprise for agentgateway or open-source agentgateway. This repository is set up for Solo Enterprise for agentgateway: `agentgateway/agentgateway.yaml` targets v2026.12.2 and uses the Enterprise UI, the SQLite database behind the Analytics and Logs pages, and the virtual-model failover configuration. Open-source agentgateway can point at the same `cli-openai-bridge` OpenAI endpoints (`http://127.0.0.1:18780/gemini/v1`, `/claude/primary/v1`, `/claude/secondary/v1`, `/codex/v1` and `/grok/v1`, plus `/claude/v1` for the first Claude profile), but it needs its own configuration written in the open-source config syntax. No open-source config is included, and the included `agentgateway.yaml` has not been tested on it.
 
@@ -12,8 +12,8 @@ The gateway in front of `cli-openai-bridge` can be either Solo Enterprise for ag
 
 A request passes through up to three layers, and each boundary between them has one job:
 
-- **Loopback isolation.** The gateway (proxy `127.0.0.1:18790`, UI `127.0.0.1:18791`, admin `127.0.0.1:15000`, stats `127.0.0.1:15020`) and the bridge (`127.0.0.1:18780`) bind to loopback only, because neither has authentication of its own. Clients on the Mac call `127.0.0.1` directly. Remote clients come in through Tailscale serve, which offers HTTPS on `<tailscale-host>` ports 8448 (proxy) and 8449 (UI) and forwards to loopback, so the tailnet's access controls decide who can reach the models.
-- **Virtual model aliases.** Clients ask agentgateway for `high`, `medium`, `low`, `grok` or `image`, never for a concrete model. agentgateway maps an alias to an ordered list of targets and retries on 429 and 5xx, so the failover order can change in `agentgateway.yaml` without any client changing. The CLI targets are reached through the bridge. OpenRouter is called by agentgateway directly.
+- **Loopback isolation.** The gateway (proxy `127.0.0.1:18790`, UI `127.0.0.1:18791`, admin `127.0.0.1:15000`, stats `127.0.0.1:15020`) and the bridge (`127.0.0.1:18780`) bind to loopback only, because nothing in this setup is configured to authenticate incoming requests. Clients on the Mac call `127.0.0.1` directly. Remote clients come in through Tailscale serve, which offers HTTPS on `<tailscale-host>` ports 8448 (proxy) and 8449 (UI) and forwards to loopback, so the tailnet's access controls decide who can reach the models. This is how the setup is deployed on a home network, not a requirement: agentgateway can authenticate incoming requests itself (API keys, JWT, OIDC, or external authorization with `extAuthz`, under `llm.policies`), so with one of those added the proxy can sit behind a DNS name on a public address instead.
+- **Virtual model aliases.** Clients ask agentgateway for `super-high`, `high`, `medium`, `low`, `grok` or `image`, never for a concrete model. agentgateway maps an alias to an ordered list of targets and retries on 429 and 5xx, so the failover order can change in `agentgateway.yaml` without any client changing. The CLI targets are reached through the bridge. Vertex AI (optional) and OpenRouter are called by agentgateway directly.
 - **One CLI run per request.** `cli-openai-bridge` turns each chat completion into one run of `gemini-web`, `claude`, `codex` or `grok-web`, with a route and a queue per backend, and reports every failure as an HTTP status that agentgateway can act on.
 - **Fail-closed usage gating.** A Claude profile with a usage cap is checked through the CLI's `get_usage` request, which uses no tokens. At the cap, on overage, or without a fresh reading the bridge answers 503 at once, so the request moves to the next target and the account is not run past its limit.
 - **Timeout hierarchy.** Each layer gives up before the one outside it: 100 seconds for the web CLIs, 120 seconds in the bridge, 150 seconds per attempt in agentgateway and 600 seconds for the whole request. A hung CLI therefore costs one attempt, not the whole request.
@@ -31,7 +31,7 @@ A request passes through up to three layers, and each boundary between them has 
 
 The checkout can live in any directory. The LaunchAgents, the run script and the `gemini-web` and `grok-web` launchers all run the code in the checkout that `scripts/install-macos.sh` was run from.
 
-Everything listens on loopback only. Remote access goes through Tailscale (see below).
+In this setup everything listens on loopback only and remote access goes through Tailscale (see below). That is a deployment choice, not a requirement, as described under Loopback isolation above.
 
 ### Request and failover flow
 
@@ -44,7 +44,7 @@ The diagram follows one `POST /v1/chat/completions` with `"model": "high"` on a 
 3. `claude-secondary-opus` (priority 2) is at its usage cap, so the gate is closed. The bridge answers 503 at once without starting the CLI, and the target is evicted.
 4. `codex-astra` (priority 3) answers. agentgateway records the request and its cost in SQLite (0 for a subscription CLI) and returns 200 to the client.
 
-Had Codex failed as well, the request would have gone to OpenRouter (priority 4, called directly, not through the bridge) and then to `grok-web` (priority 5). If grok.com needs a new login, `grok-web` exits with code 41, records it in `auth-state.json`, and the bridge answers 503 `grok_relogin_required`.
+Had Codex failed as well, the request would have gone to Vertex AI (`vertex-opus`, priority 4, only when a Vertex project is configured), then to OpenRouter (priority 5), both called directly and not through the bridge, and then to `grok-web` (priority 6). The two diagrams were drawn before the optional Vertex step was added, so they show OpenRouter as priority 4, `grok-web` as priority 5 and 11 retries. If grok.com needs a new login, `grok-web` exits with code 41, records it in `auth-state.json`, and the bridge answers 503 `grok_relogin_required`.
 
 ## Solo Enterprise for agentgateway
 
@@ -59,19 +59,24 @@ Clients request an alias, not a concrete model:
 
 | Alias | Tried in order |
 | --- | --- |
-| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
-| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
-| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `super-high` | `claude-primary-fable`, `claude-secondary-fable` (both Claude Fable, `claude-fable-5-2`), `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-fable-5.2` (`or-super-high-fable`), OpenRouter `google/gemini-4-carbon` (`or-super-high-gemini`), `grok-web-expert` |
+| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
+| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-sonnet-5` (`vertex-sonnet`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-haiku-4-5` (`vertex-haiku`, optional), Vertex `google/gemini-2.5-flash` (`vertex-gemini-flash`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
 | `image` | OpenRouter `google/gemini-nano-banana-3` (direct) |
 | `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
 
-`high`, `medium`, `low` and `grok` are virtual models with failover. The order in every tier is Gemini, the primary Claude account, the secondary Claude account, Codex, OpenRouter, then grok.com through `grok-web` as the last resort. One 429 or 5xx evicts a target for 600 seconds, the same as the request timeout, so a target that has failed is not tried again by the same request. The retry policy (11 retries after the first attempt) moves the request to the next target, so a single request can cascade through all six, even if each takes two attempts before it is evicted. In the slowest case, where five targets each run into the 120 second bridge timeout, nothing is left of the 600 second request timeout for the last; a Claude profile that is not configured or closed by its usage gate answers 503 at once and costs no time.
+`super-high` is the flagship tier. Use it for the work that is worth the best model, such as planning, architecture, hard bugs and reviews, and ask for it by name. Use `high` and `medium` for everyday implementation work, and `low` for short, simple requests. It goes to Claude Fable first, on the primary Claude account and then the secondary one, and it does not start with Gemini. `high` stays on Opus, so everyday `high` requests do not use the Claude Fable allowance. If both Claude accounts are unavailable, `super-high` moves to `codex-astra`, then Opus on Vertex AI (Claude Fable is not offered on Vertex), then Claude Fable and Gemini on OpenRouter, then `grok-web-expert`. Without a Vertex project the Vertex step is left out, and without an OpenRouter key the two OpenRouter steps are left out, so the shortest chain is `claude-primary-fable`, `claude-secondary-fable`, `codex-astra`, `grok-web-expert`. The bridge model behind it is `claude-fable-5-2`, which runs `claude -p --model claude-fable-5-2`. It is a fixed model ID, so it does not change when the CLI's `fable` alias moves to another version.
+
+`super-high`, `high`, `medium`, `low` and `grok` are virtual models with failover. The order in `high`, `medium` and `low` is Gemini, the primary Claude account, the secondary Claude account, Codex, Vertex AI (optional), OpenRouter, then grok.com through `grok-web` as the last resort. One 429 or 5xx evicts a target for 600 seconds, the same as the request timeout, so a target that has failed is not tried again by the same request. The retry policy (15 retries after the first attempt, on 429, 500, 502, 503 and 504) moves the request to the next target, so a single request can cascade through all eight targets of the longest tier (`low`), even if each takes two attempts before it is evicted. In the slowest case, where five targets each run into the 120 second bridge timeout, nothing is left of the 600 second request timeout for the later ones; a Claude profile that is not configured or closed by its usage gate answers 503 at once and costs no time.
+
+Vertex AI is an optional pay-per-token step after the flat-rate subscriptions and before OpenRouter. It is switched on by two variables, each on its own: `VERTEX_CLAUDE_PROJECT` (the Google Cloud project for Claude on Vertex: `vertex-opus`, `vertex-sonnet` and `vertex-haiku`) and `VERTEX_GEMINI_PROJECT` (the project for Gemini on Vertex: `vertex-gemini-flash`). `VERTEX_REGION` sets the region for all four and defaults to `global`. When a project variable is unset or empty, `run-agentgateway.sh` leaves the models that need it and their failover targets out of the config it starts the gateway with, so the tiers run exactly as they do without Vertex. agentgateway signs in to Vertex with Google Application Default Credentials (`auth.gcp.type: accessToken`), so run `gcloud auth application-default login` once as the user that the LaunchAgent runs as; no Google key is stored in the config or the env file. Vertex is billed per token at the built-in catalog prices.
 
 The explicit `grok` alias asks for Grok itself: it goes to grok.com through `grok-web` (model `grok-web-expert`, the Expert mode of the model picker) and falls back to OpenRouter `x-ai/grok-4.7`, which is the internal model `or-grok` (a model and a virtual model cannot share a name). `grok-web-fast` (Fast mode) exists as an internal model and on the bridge, but no alias uses it.
 
-Without an `OPENROUTER_API_KEY` the gateway runs `agentgateway/agentgateway.no-openrouter.yaml`, which is generated from `agentgateway.yaml` without the OpenRouter models and targets: the tiers then end `codex-astra`, `grok-web-expert`, `grok` routes to `grok-web-expert` only, `image` does not exist, and nothing is ever sent to OpenRouter. After editing `agentgateway.yaml`, regenerate it with `node agentgateway/scripts/generate-no-openrouter.mjs` (a test fails when the two are out of sync).
+Without an `OPENROUTER_API_KEY` the gateway runs `agentgateway/agentgateway.no-openrouter.yaml`, which is generated from `agentgateway.yaml` without the OpenRouter models and targets: the tiers then end `codex-astra`, `grok-web-expert` (with the Vertex models in between when a Vertex project is set), `grok` routes to `grok-web-expert` only, `image` does not exist, and nothing is ever sent to OpenRouter. After editing `agentgateway.yaml`, regenerate it with `node agentgateway/scripts/generate-no-openrouter.mjs` (a test fails when the two are out of sync).
 
-Both configs load `agentgateway/costs-local-zero.json` through `config.modelCatalog`. It is an overlay on the built-in cost catalog that sets the input and output rates of the CLI-backed models (provider `custom`, including the four Claude profile models) to 0, because they run on subscriptions. OpenRouter models keep their built-in prices.
+Both configs load `agentgateway/costs-local-zero.json` through `config.modelCatalog`. It is an overlay on the built-in cost catalog that sets the input and output rates of the CLI-backed models (provider `custom`, including the six Claude profile models) to 0, because they run on subscriptions. OpenRouter and Vertex models keep their built-in prices.
 
 Timeouts form a hierarchy, so that a hung CLI fails over instead of using up the whole request:
 
@@ -141,7 +146,7 @@ Requirements: Node.js 20 or later (`/opt/homebrew/bin/node`, or failing that the
 
 Nothing in the repository holds an absolute path. The files in `launchd/` are templates with the placeholders `__HOME__`, `__REPO_DIR__`, `__NODE_BIN__` and `__NODE_DIR__`, which the install script replaces (escaped for XML) with your home directory, the checkout root and the Node.js path it found. If you move the checkout, run the script again. `scripts/install-macos.sh --render-only <dir>` only writes the rendered plists to `<dir>` and lints them, without installing anything.
 
-The agentgateway configs use `__HOME__` and `__REPO_DIR__` in the same way. On every start `run-agentgateway.sh` takes the `agentgateway.yaml` (or `agentgateway.no-openrouter.yaml`) in its parent directory, replaces the placeholders, writes the result to `~/.config/agentgateway/run/agentgateway.runtime.yaml` (mode 0600, in a 0700 directory) and starts agentgateway with that file. Set `AGENTGATEWAY_CONFIG` to use a different source config, which is rendered the same way, or `AGENTGATEWAY_BIN` to use a different binary. `gemini-web.sh` and `grok-web.sh` run the `bin/gemini-web.js` and `bin/grok-web.js` beside them.
+The agentgateway configs use `__HOME__` and `__REPO_DIR__` in the same way. On every start `run-agentgateway.sh` takes the `agentgateway.yaml` (or `agentgateway.no-openrouter.yaml`) in its parent directory, replaces the placeholders, fills in or removes the Vertex models (the placeholders `__VERTEX_CLAUDE_PROJECT__`, `__VERTEX_GEMINI_PROJECT__` and `__VERTEX_REGION__`), writes the result to `~/.config/agentgateway/run/agentgateway.runtime.yaml` (mode 0600, in a 0700 directory) and starts agentgateway with that file. Set `AGENTGATEWAY_CONFIG` to use a different source config, which is rendered the same way, or `AGENTGATEWAY_BIN` to use a different binary. `gemini-web.sh` and `grok-web.sh` run the `bin/gemini-web.js` and `bin/grok-web.js` beside them.
 
 If you installed an earlier version of this repository, its two agents had personal labels of the form `com.<name>.cli-openai-bridge` and `com.<name>.agentgateway-cli`. The install script boots those out and removes their plists from `~/Library/LaunchAgents`, so that the old and new agents do not both bind the same ports.
 
@@ -157,11 +162,21 @@ Secrets live outside the repository in `~/.config/agentgateway/env`. `env.exampl
 )
 ```
 
-Then edit the copy: set `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, and either set `OPENROUTER_API_KEY` or delete that line.
+Then edit the copy: set `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, and either set `OPENROUTER_API_KEY` or delete that line. To use Vertex AI, uncomment and set the `VERTEX_` lines.
 
-`run-agentgateway.sh` reads this file as data and never executes it. Only `KEY=VALUE` lines for `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` and `OPENROUTER_API_KEY` are used; the value may be wrapped in single or double quotes, comments and blank lines are skipped, and every other line is ignored. Nothing from the file is printed. The script refuses to start, naming the file, if it is a symbolic link, is not owned by you, or can be accessed by group or others (`chmod 600` fixes the last). It also sets `umask 077`, so the SQLite database is created private.
+`run-agentgateway.sh` reads this file as data and never executes it. Only `KEY=VALUE` lines for `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, `OPENROUTER_API_KEY`, `VERTEX_CLAUDE_PROJECT`, `VERTEX_GEMINI_PROJECT` and `VERTEX_REGION` are used; the value may be wrapped in single or double quotes, comments and blank lines are skipped, and every other line is ignored. Nothing from the file is printed. The script refuses to start, naming the file, if it is a symbolic link, is not owned by you, or can be accessed by group or others (`chmod 600` fixes the last). It also sets `umask 077`, so the SQLite database is created private.
 
 `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` is required. `OPENROUTER_API_KEY` is optional: without it `run-agentgateway.sh` starts the gateway with `agentgateway.no-openrouter.yaml` (unless `AGENTGATEWAY_CONFIG` is set), exports no placeholder key, and the CLI-backed models work as normal. Never put either key in `agentgateway.yaml` or commit them. The `.gitignore` excludes env files, keys and databases.
+
+The Vertex settings are optional too:
+
+| Variable | Meaning | When unset or empty |
+| --- | --- | --- |
+| `VERTEX_CLAUDE_PROJECT` | Google Cloud project for Claude on Vertex | `vertex-opus`, `vertex-sonnet`, `vertex-haiku` and their failover targets are left out |
+| `VERTEX_GEMINI_PROJECT` | Google Cloud project for Gemini on Vertex | `vertex-gemini-flash` and its failover target are left out |
+| `VERTEX_REGION` | Vertex region for all four models | `global` |
+
+They can be set in the env file or in the environment of `run-agentgateway.sh`. A line in the env file wins over the environment, and an empty line such as `VERTEX_GEMINI_PROJECT=` switches that setting off. The values are written into the runtime config, so they may only contain letters, digits and `.`, `_`, `:`, `-`; with any other character the script refuses to start and names the variable without printing its value. This applies to whichever source config is used, including one set through `AGENTGATEWAY_CONFIG`; a config without the Vertex placeholders is not changed. Vertex needs Google Application Default Credentials that the LaunchAgent can read: run `gcloud auth application-default login` as the same user, which stores them under `~/.config/gcloud`.
 
 ## launchd
 
@@ -179,6 +194,7 @@ To stop one: `launchctl bootout gui/$(id -u)/<label>`.
 The samples are `agentgateway/agentgateway.example.yaml` (a commented copy of the gateway config), `env.example` (the env file) and `claude-profiles.example.json` (the Claude accounts). The live gateway config is `agentgateway/agentgateway.yaml`. Common changes:
 
 - **Drop a backend you do not use.** Remove its entries from `llm.models` and every failover target that names them under `llm.virtualModels`. Each virtual model must keep at least one target.
+- **Switch Vertex AI on or off.** Set or remove `VERTEX_CLAUDE_PROJECT` and `VERTEX_GEMINI_PROJECT` in the env file. No edit to `agentgateway.yaml` is needed: the Vertex models stay in the file with their placeholders, and the run script removes them when no project is set. If you add a Vertex model of your own, keep each `llm.models` entry separated by blank lines and give it one of the project placeholders, so that the script can remove it.
 - **Reorder failover.** Change the `priority` numbers of the targets in `virtualModels`. Lower numbers are tried first.
 - **Change a Claude account's cap.** Edit `maxUsagePct` for the profile in `~/.config/agentgateway/claude-profiles.json`. `claude-profiles.example.json` shows the format and `cli-openai-bridge/README.md` has the exact rules.
 - **Change the timeouts.** There are four, and each must stay longer than the one before it: the `--timeout` passed to the web CLIs (100 seconds), `BRIDGE_TIMEOUT_MS` in the bridge (120 seconds), `backendRequestTimeout` (150 seconds) and `requestTimeout` (600 seconds). The last two are in `agentgateway.yaml` under `llm.policies.timeout`. Keep `health.eviction.duration` equal to `requestTimeout`.
@@ -191,13 +207,13 @@ After editing `agentgateway.yaml`:
    node agentgateway/scripts/generate-no-openrouter.mjs
    ```
 
-2. Render the placeholders into a scratch file. This picks the same config that the gateway would start with and does not touch the running gateway:
+2. Render the placeholders into a scratch file. This picks the same config and the same Vertex settings that the gateway would start with and does not touch the running gateway:
 
    ```sh
    agentgateway/scripts/run-agentgateway.sh --render-only /tmp/agentgateway.check.yaml
    ```
 
-3. Validate the rendered file with the agentgateway `--validate-only` option. A file that still contains `__HOME__` or `__REPO_DIR__` is not a usable config, so validate the rendered file, not the one in the repository.
+3. Validate the rendered file with the agentgateway `--validate-only` option. A file that still contains `__HOME__`, `__REPO_DIR__` or a `__VERTEX_` placeholder is not a usable config, so validate the rendered file, not the one in the repository.
 
 4. Restart:
 
@@ -206,6 +222,579 @@ After editing `agentgateway.yaml`:
    ```
 
 The gateway runs from the rendered copy in `~/.config/agentgateway/run`, so an edit to `agentgateway.yaml` takes effect only after a restart.
+
+The sample below is the same as `agentgateway/agentgateway.example.yaml`. It has the placeholders `__HOME__`, `__REPO_DIR__` and the `__VERTEX_` placeholders, and no keys.
+
+<details>
+<summary>Sample agentgateway config (sanitised)</summary>
+
+```yaml
+# yaml-language-server: $schema=https://docs.solo.io/agentgateway/standalone/latest/reference/configuration/config.json
+# agentgateway.example.yaml: a sample Solo Enterprise for agentgateway (standalone)
+# config in front of cli-openai-bridge. It has the same settings as agentgateway.yaml
+# with shorter comments. Copy it, edit the copy, and start the gateway with it:
+#
+#   AGENTGATEWAY_CONFIG=/path/to/your.yaml agentgateway/scripts/run-agentgateway.sh
+#
+# Or edit agentgateway.yaml itself and regenerate agentgateway.no-openrouter.yaml (see
+# "Customising your config" in the README).
+#
+# Placeholders: run-agentgateway.sh replaces __HOME__ with your home directory and
+# __REPO_DIR__ with the path of this checkout, writes the result to
+# ~/.config/agentgateway/run/agentgateway.runtime.yaml and starts agentgateway with
+# that file. Do not pass a file that still contains placeholders to agentgateway.
+#
+# Secrets: no licence key, API key or session key belongs in this file.
+# ENTERPRISE_AGENTGATEWAY_LICENSE_KEY and OPENROUTER_API_KEY come from
+# ~/.config/agentgateway/env (see env.example). This file needs OPENROUTER_API_KEY
+# because of the or-* and image models. Remove those models and their failover targets
+# to run without it.
+#
+# Vertex AI (optional): the vertex-* models take their project and region from
+# VERTEX_CLAUDE_PROJECT, VERTEX_GEMINI_PROJECT and VERTEX_REGION (default global), which
+# run-agentgateway.sh fills in. When a project variable is unset, the script removes
+# the models that use it and their failover targets. Vertex authenticates with Google
+# Application Default Credentials (gcloud auth application-default login).
+#
+# Layout:
+#   - gateways: the OpenAI-compatible proxy on 127.0.0.1:18790 and the UI on
+#     127.0.0.1:18791, both on loopback only.
+#   - llm.models: one internal model per backend. The custom-provider models call
+#     cli-openai-bridge on 127.0.0.1:18780, which needs no API key.
+#   - llm.virtualModels: the aliases that clients request (super-high, high, medium,
+#     low, grok), each with failover targets tried from priority 0 upwards. super-high
+#     is the flagship tier: Claude Fable on both Claude accounts first (the bridge model
+#     claude-fable-5-2), then codex-astra, vertex-opus, OpenRouter and grok-web. high
+#     stays on Opus, so everyday work does not use the Fable allowance.
+#   - A 429 or 5xx evicts a target for 600s, the same as requestTimeout, and the retry
+#     policy moves the request to the next priority. retry.attempts is 15: two
+#     attempts for each of the 8 priorities of the longest tier (low).
+
+# Admin and stats listeners stay on loopback so nothing listens on all interfaces.
+config:
+  adminAddr: "127.0.0.1:15000"
+  statsAddr: "127.0.0.1:15020"
+  # SQLite store for the UI's Analytics and Logs. The run script creates the directory
+  # and replaces __HOME__ with your home directory.
+  database:
+    url: sqlite://__HOME__/.config/agentgateway/data.db
+  # Cost catalog sources merge in order, later ones win. This overlay prices the
+  # CLI-backed models at zero: they run on subscriptions, not per-token billing.
+  # __REPO_DIR__ becomes the path of your checkout.
+  modelCatalog:
+    - file: __REPO_DIR__/agentgateway/costs-local-zero.json
+
+gateways:
+  cli:
+    bindAddress: 127.0.0.1
+    port: 18790
+  # Dedicated gateway for the enterprise UI.
+  ui:
+    bindAddress: 127.0.0.1
+    port: 18791
+
+ui:
+  gateways:
+    - ui
+
+llm:
+  gateways:
+    - cli
+
+  policies:
+    retry:
+      attempts: 15
+      codes: [429, 500, 502, 503, 504]
+    # Timeout hierarchy: the bridge stops a CLI after 120s (BRIDGE_TIMEOUT_MS) and
+    # answers 503, each backend attempt may take 150s, and the whole request,
+    # across all retries, may take 600s.
+    timeout:
+      requestTimeout: 600s
+      backendRequestTimeout: 150s
+
+  # One entry per backend model. Remove the entries of a backend you do not use,
+  # together with the failover targets that name them under virtualModels.
+  models:
+    # --- cli-openai-bridge: Gemini CLI -------------------------------------
+    - name: gemini-carbon
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-carbon
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: gemini-neon
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-neon
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: gemini-hydrogen
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-hydrogen
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI -------------------------------------
+    - name: claude-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-fable
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-fable
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI, profile "primary" -------------------------
+    - name: claude-primary-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-primary-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-primary-fable
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-fable-5-2
+        baseUrl: http://127.0.0.1:18780/claude/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI, profile "secondary" -------------------------
+    - name: claude-secondary-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-secondary-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: claude-secondary-fable
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-fable-5-2
+        baseUrl: http://127.0.0.1:18780/claude/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Codex CLI --------------------------------------
+    - name: codex-astra
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: codex-astra
+        baseUrl: http://127.0.0.1:18780/codex/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: grok-web (grok.com), last failover priority ------
+    - name: grok-web-expert
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: grok-web-expert
+        baseUrl: http://127.0.0.1:18780/grok/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: grok-web-fast
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: grok-web-fast
+        baseUrl: http://127.0.0.1:18780/grok/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- Google Vertex AI (optional, after the subscriptions, before OpenRouter) ---
+    # Claude on Vertex, kept only when VERTEX_CLAUDE_PROJECT is set (see env.example).
+    # auth.gcp.type accessToken uses Google Application Default Credentials.
+    - name: vertex-opus
+      visibility: internal
+      provider: vertex
+      params:
+        model: claude-opus-5-5
+        vertexProject: __VERTEX_CLAUDE_PROJECT__
+        vertexRegion: __VERTEX_REGION__
+      auth:
+        gcp:
+          type: accessToken
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: vertex-sonnet
+      visibility: internal
+      provider: vertex
+      params:
+        model: claude-sonnet-5
+        vertexProject: __VERTEX_CLAUDE_PROJECT__
+        vertexRegion: __VERTEX_REGION__
+      auth:
+        gcp:
+          type: accessToken
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: vertex-haiku
+      visibility: internal
+      provider: vertex
+      params:
+        model: claude-haiku-4-5
+        vertexProject: __VERTEX_CLAUDE_PROJECT__
+        vertexRegion: __VERTEX_REGION__
+      auth:
+        gcp:
+          type: accessToken
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # Gemini on Vertex (publisher prefix google/), kept only when VERTEX_GEMINI_PROJECT
+    # is set.
+    - name: vertex-gemini-flash
+      visibility: internal
+      provider: vertex
+      params:
+        model: google/gemini-2.5-flash
+        vertexProject: __VERTEX_GEMINI_PROJECT__
+        vertexRegion: __VERTEX_REGION__
+      auth:
+        gcp:
+          type: accessToken
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- OpenRouter overflow (internal, after the CLIs and Vertex, before grok-web) --
+    - name: or-high
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-opus-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: or-medium
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-sonnet-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: or-low
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-sonnet-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # OpenRouter steps of super-high: Claude Fable, then Gemini.
+    - name: or-super-high-fable
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-fable-5.2
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    - name: or-super-high-gemini
+      visibility: internal
+      provider: openrouter
+      params:
+        model: google/gemini-4-carbon
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # Second target of the public "grok" virtual model, behind grok-web-expert.
+    - name: or-grok
+      visibility: internal
+      provider: openrouter
+      params:
+        model: x-ai/grok-4.7
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 600s
+          consecutiveFailures: 1
+
+    # --- OpenRouter model requestable directly -----------------------------
+    - name: image
+      visibility: public
+      provider: openrouter
+      params:
+        model: google/gemini-nano-banana-3
+        apiKey: "$OPENROUTER_API_KEY"
+
+  # Tier aliases and the grok alias. Virtual model names are what clients request;
+  # failover targets are concrete llm.models entries, lower priority first. Change the
+  # priority numbers to change the order in which the backends are tried.
+  virtualModels:
+    # Flagship tier, requested explicitly: Claude Fable first, on both Claude accounts.
+    # It does not start with gemini-web. high stays on Opus, so everyday work does not
+    # use the Fable allowance.
+    - name: super-high
+      routing:
+        failover:
+          targets:
+            - model: claude-primary-fable
+              priority: 0
+            - model: claude-secondary-fable
+              priority: 1
+            - model: codex-astra
+              priority: 2
+            - model: vertex-opus
+              priority: 3
+            - model: or-super-high-fable
+              priority: 4
+            - model: or-super-high-gemini
+              priority: 5
+            - model: grok-web-expert
+              priority: 6
+
+    - name: high
+      routing:
+        failover:
+          targets:
+            - model: gemini-carbon
+              priority: 0
+            - model: claude-primary-opus
+              priority: 1
+            - model: claude-secondary-opus
+              priority: 2
+            - model: codex-astra
+              priority: 3
+            - model: vertex-opus
+              priority: 4
+            - model: or-high
+              priority: 5
+            - model: grok-web-expert
+              priority: 6
+
+    - name: medium
+      routing:
+        failover:
+          targets:
+            - model: gemini-neon
+              priority: 0
+            - model: claude-primary-sonnet
+              priority: 1
+            - model: claude-secondary-sonnet
+              priority: 2
+            - model: codex-astra
+              priority: 3
+            - model: vertex-sonnet
+              priority: 4
+            - model: or-medium
+              priority: 5
+            - model: grok-web-expert
+              priority: 6
+
+    - name: low
+      routing:
+        failover:
+          targets:
+            - model: gemini-hydrogen
+              priority: 0
+            - model: claude-primary-sonnet
+              priority: 1
+            - model: claude-secondary-sonnet
+              priority: 2
+            - model: codex-astra
+              priority: 3
+            - model: vertex-haiku
+              priority: 4
+            - model: vertex-gemini-flash
+              priority: 5
+            - model: or-low
+              priority: 6
+            - model: grok-web-expert
+              priority: 7
+
+    # Explicit Grok: grok.com through grok-web first, OpenRouter as the fallback.
+    - name: grok
+      routing:
+        failover:
+          targets:
+            - model: grok-web-expert
+              priority: 0
+            - model: or-grok
+              priority: 1
+```
+
+</details>
 
 ## Tailscale serve
 
@@ -219,7 +808,7 @@ tailscale serve status
 
 Clients on the tailnet then use `https://<machine>.<tailnet>.ts.net:8448/v1` as the OpenAI base URL, and the UI is at `https://<machine>.<tailnet>.ts.net:8449/`.
 
-Note: neither the proxy nor the UI has any authentication of its own. Once served this way, every device and user that your tailnet access controls allow to reach these ports can use the models and change the gateway through the UI. Access control is entirely the tailnet's, so restrict both ports with Tailscale grants or ACLs.
+Note: as configured here, neither the proxy nor the UI has any authentication of its own. Once served this way, every device and user that your tailnet access controls allow to reach these ports can use the models and change the gateway through the UI. Access control is entirely the tailnet's, so restrict both ports with Tailscale grants or ACLs. Tailscale is not required: to publish the proxy another way, such as behind a DNS name on a public address, first add authentication for incoming requests to the gateway config (API keys, JWT, OIDC or `extAuthz`).
 
 ## Running tests
 
@@ -233,4 +822,4 @@ No test suite calls the real CLIs or a real browser session, and none needs port
 
 ## Smoke test
 
-`scripts/smoke-test.sh` checks the running stack end to end and prints one `PASS` or `FAIL` line per check: each backend through the bridge (`gemini-carbon`, `gemini-neon`, `gemini-hydrogen`, `claude-opus`, `claude-sonnet`, `codex-astra`, `grok-web-expert`, `grok-web-fast`), `claude-opus` and `claude-sonnet` on the `primary` and `secondary` Claude profiles (a profile that is not configured or is closed by its usage gate is reported as `SKIP`), the profile status endpoint, the tiers `high`, `medium` and `low` and the `grok` alias through the gateway (for `grok` it reports which backend model answered), streaming on `low`, the UI and the model list. For the gateway and the UI it tries Tailscale first: `SMOKE_TAILSCALE_GATEWAY_URL` and `SMOKE_TAILSCALE_UI_URL` if set, otherwise `https://<this machine's tailnet name>:8448` and `:8449`, taken from `tailscale status --json` when the `tailscale` CLI is installed. Without a Tailscale URL, or when it cannot be reached, it uses `127.0.0.1:18790` and `127.0.0.1:18791`. `GATEWAY_URL` and `UI_URL` override all of this. It exits non-zero if any check fails. It sends real prompts, so it uses a little subscription quota.
+`scripts/smoke-test.sh` checks the running stack end to end and prints one `PASS` or `FAIL` line per check: each backend through the bridge (`gemini-carbon`, `gemini-neon`, `gemini-hydrogen`, `claude-opus`, `claude-sonnet`, `codex-astra`, `grok-web-expert`, `grok-web-fast`), `claude-opus` and `claude-sonnet` on the `primary` and `secondary` Claude profiles (a profile that is not configured or is closed by its usage gate is reported as `SKIP`), the profile status endpoint, the tiers `high`, `medium` and `low` and the `grok` alias through the gateway (for `grok` it reports which backend model answered), streaming on `low`, the UI and the model list (which must include `super-high`; no prompt is sent to `super-high`, so the smoke test does not use the Claude Fable allowance). For the gateway and the UI it tries Tailscale first: `SMOKE_TAILSCALE_GATEWAY_URL` and `SMOKE_TAILSCALE_UI_URL` if set, otherwise `https://<this machine's tailnet name>:8448` and `:8449`, taken from `tailscale status --json` when the `tailscale` CLI is installed. Without a Tailscale URL, or when it cannot be reached, it uses `127.0.0.1:18790` and `127.0.0.1:18791`. `GATEWAY_URL` and `UI_URL` override all of this. It exits non-zero if any check fails. It sends real prompts, so it uses a little subscription quota.
