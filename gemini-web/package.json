@@ -1,0 +1,19 @@
+{
+  "name": "gemini-web-cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Drive gemini.google.com from the terminal with Playwright and a local persistent browser profile",
+  "type": "module",
+  "bin": {
+    "gemini-web": "./bin/gemini-web.js"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright": "1.59.1"
+  }
+}

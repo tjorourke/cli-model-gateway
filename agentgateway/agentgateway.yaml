@@ -1,0 +1,263 @@
+# yaml-language-server: $schema=https://docs.solo.io/agentgateway/standalone/latest/reference/configuration/config.json
+# agentgateway.yaml -- Solo Enterprise for agentgateway v2026.12.2 (standalone)
+# in front of cli-openai-bridge.
+#
+# Docs pages used (https://docs.solo.io/agentgateway/standalone/latest/):
+#   - setup/install/binary   (installing the enterprise binary)
+#   - setup/license          (ENTERPRISE_AGENTGATEWAY_LICENSE_KEY in the environment)
+#   - setup/database         (config.database, SQLite for Analytics and Logs)
+#   - setup/ui/gateway-ui    (dedicated UI gateway, top-level ui.gateways)
+#   - llm/virtual-models     (virtualModels, failover, health/eviction)
+#
+# Notes:
+#   - No licence key or API key belongs in this file. The licence key
+#     (ENTERPRISE_AGENTGATEWAY_LICENSE_KEY) and OPENROUTER_API_KEY come from the
+#     environment of the agentgateway process (see scripts/run-agentgateway.sh).
+#   - The bridge needs no API key, so the custom-provider models set no params.apiKey.
+#   - The custom provider appends /chat/completions to params.baseUrl for the
+#     `completions` format.
+#   - Failover is driven by eviction: with consecutiveFailures: 1 a single unhealthy
+#     response (429 or 5xx) evicts the target for health.eviction.duration, and
+#     llm.policies.retry lets the same request be re-selected onto the next
+#     priority, so one request can cascade gemini -> claude -> codex -> openrouter.
+#   - retry.attempts is 7 so a single cold request can reach all 4 failover
+#     priorities even if an endpoint takes 2 attempts before it is evicted.
+#   - The UI is served on its own loopback gateway (127.0.0.1:18791), separate
+#     from the LLM proxy gateway (127.0.0.1:18790).
+#   - No rate limits here on purpose.
+
+# Admin and stats listeners stay on loopback so nothing listens on all interfaces.
+config:
+  adminAddr: "127.0.0.1:15000"
+  statsAddr: "127.0.0.1:15020"
+  # SQLite store for the UI's Analytics and Logs. The run script creates the directory.
+  database:
+    url: sqlite:///Users/tomorourke/.config/agentgateway/data.db
+
+gateways:
+  cli:
+    bindAddress: 127.0.0.1
+    port: 18790
+  # Dedicated gateway for the enterprise UI.
+  ui:
+    bindAddress: 127.0.0.1
+    port: 18791
+
+ui:
+  gateways:
+    - ui
+
+llm:
+  gateways:
+    - cli
+
+  policies:
+    retry:
+      attempts: 7
+      codes: [429, 500, 502, 503, 504]
+    timeout:
+      requestTimeout: 300s
+      backendRequestTimeout: 300s
+
+  models:
+    # --- cli-openai-bridge: Gemini CLI -------------------------------------
+    - name: gemini-carbon
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-carbon
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    - name: gemini-neon
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-neon
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    - name: gemini-hydrogen
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: gemini-hydrogen
+        baseUrl: http://127.0.0.1:18780/gemini/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Claude CLI -------------------------------------
+    - name: claude-opus
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-opus
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    - name: claude-sonnet
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-sonnet
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    - name: claude-fable
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: claude-fable
+        baseUrl: http://127.0.0.1:18780/claude/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    # --- cli-openai-bridge: Codex CLI --------------------------------------
+    - name: codex-astra
+      visibility: internal
+      provider:
+        custom:
+          formats:
+            - type: completions
+      params:
+        model: codex-astra
+        baseUrl: http://127.0.0.1:18780/codex/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    # --- OpenRouter overflow (internal, last failover priority) ------------
+    - name: or-high
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-opus-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    - name: or-medium
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-sonnet-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    - name: or-low
+      visibility: internal
+      provider: openrouter
+      params:
+        model: anthropic/claude-sonnet-5.5
+        apiKey: "$OPENROUTER_API_KEY"
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 30s
+          consecutiveFailures: 1
+
+    # --- OpenRouter models requestable directly ----------------------------
+    - name: image
+      visibility: public
+      provider: openrouter
+      params:
+        model: google/gemini-nano-banana-3
+        apiKey: "$OPENROUTER_API_KEY"
+
+    - name: grok
+      visibility: public
+      provider: openrouter
+      params:
+        model: x-ai/grok-4.7
+        apiKey: "$OPENROUTER_API_KEY"
+
+  # Tier aliases. Virtual model names are what clients request; failover
+  # targets are concrete llm.models entries, lower priority first.
+  virtualModels:
+    - name: high
+      routing:
+        failover:
+          targets:
+            - model: gemini-carbon
+              priority: 0
+            - model: claude-opus
+              priority: 1
+            - model: codex-astra
+              priority: 2
+            - model: or-high
+              priority: 3
+
+    - name: medium
+      routing:
+        failover:
+          targets:
+            - model: gemini-neon
+              priority: 0
+            - model: claude-sonnet
+              priority: 1
+            - model: codex-astra
+              priority: 2
+            - model: or-medium
+              priority: 3
+
+    - name: low
+      routing:
+        failover:
+          targets:
+            - model: gemini-hydrogen
+              priority: 0
+            - model: claude-sonnet
+              priority: 1
+            - model: codex-astra
+              priority: 2
+            - model: or-low
+              priority: 3

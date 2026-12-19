@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.tomorourke.agentgateway-cli</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/tomorourke/code/cli-openai-bridge/scripts/run-agentgateway.sh</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/tomorourke/code/cli-openai-bridge</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/Users/tomorourke/.agentgateway/bin:/Users/tomorourke/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+		<key>HOME</key>
+		<string>/Users/tomorourke</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/Users/tomorourke/Library/Logs/agentgateway-cli.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/tomorourke/Library/Logs/agentgateway-cli.log</string>
+</dict>
+</plist>

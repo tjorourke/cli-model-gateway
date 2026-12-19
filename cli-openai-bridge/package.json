@@ -1,0 +1,15 @@
+{
+  "name": "cli-openai-bridge",
+  "version": "0.1.0",
+  "description": "OpenAI-compatible HTTP bridge that runs each request through a local CLI (gemini-web, claude, codex)",
+  "type": "module",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  }
+}

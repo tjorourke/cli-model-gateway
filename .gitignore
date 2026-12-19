@@ -1,0 +1,19 @@
+# Secrets and environment files
+.env
+.env.*
+env
+*.key
+*.pem
+
+# Local state
+*.db
+*.db-*
+sessions.json
+usage.jsonl
+.gemini-web-profile/
+
+# Dependencies, logs and clutter
+node_modules/
+*.log
+.DS_Store
+*.bak*
