@@ -79,6 +79,8 @@ A blocked request returns HTTP 503 with `x-subscription-router-gated: manual-cap
 
 Set `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK` in `~/.config/agentgateway/env` and redeploy. The plugin immediately posts JSON for HTTP 401 or 403, or for a 502 or 503 whose body contains a sign-in error such as `relogin_required`. Its own quota responses never trigger alerts.
 
+For Bearer authentication, set `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN` in the same environment file and redeploy. Keep the token in the environment only, never in YAML. The optional `alertWebhookTokenEnv` setting names a different environment variable if needed. At startup the plugin trims the value and omits the `Authorization` header if the variable is unset or blank.
+
 ```json
 {
   "event": "auth_expiry",
@@ -227,7 +229,7 @@ Secrets live outside the repository in `~/.config/agentgateway/env`. `env.exampl
 
 Then edit the copy: set `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, and either set `OPENROUTER_API_KEY` or delete that line. To use Vertex AI, uncomment and set the `VERTEX_` lines.
 
-`run-agentgateway.sh` reads this file as data and never executes it. Compose also passes the env file to the container, so keep it specific to the gateway. The run script reads only `KEY=VALUE` lines for `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, `OPENROUTER_API_KEY`, `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK`, `VERTEX_CLAUDE_PROJECT`, `VERTEX_GEMINI_PROJECT` and `VERTEX_REGION`. The value may be wrapped in single or double quotes, comments and blank lines are skipped, and every other line is ignored. Nothing from the file is printed. The script refuses to start, naming the file, if it is a symbolic link, is not owned by you, or can be accessed by group or others (`chmod 600` fixes the last). It also sets `umask 077`, so the SQLite database is created private.
+`run-agentgateway.sh` reads this file as data and never executes it. Compose also passes the env file to the container, so keep it specific to the gateway. The run script reads only `KEY=VALUE` lines for `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, `OPENROUTER_API_KEY`, `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK`, `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN`, `VERTEX_CLAUDE_PROJECT`, `VERTEX_GEMINI_PROJECT` and `VERTEX_REGION`. The value may be wrapped in single or double quotes, comments and blank lines are skipped, and every other line is ignored. Nothing from the file is printed. The script refuses to start, naming the file, if it is a symbolic link, is not owned by you, or can be accessed by group or others (`chmod 600` fixes the last). It also sets `umask 077`, so the SQLite database is created private.
 
 `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` is required. `OPENROUTER_API_KEY` is optional: without it `run-agentgateway.sh` starts the gateway with `agentgateway.no-openrouter.yaml` (unless `AGENTGATEWAY_CONFIG` is set), exports no placeholder key, and the CLI-backed models work as normal. Never put either key in `agentgateway.yaml` or commit them. The `.gitignore` excludes env files, keys and databases.
 

@@ -193,6 +193,7 @@ fn is_event_stream(response: &ResponseContext) -> bool {
 
 pub(crate) struct AlertManager {
     webhook: Option<Uri>,
+    webhook_authorization: Option<HeaderValue>,
     state_file: Option<PathBuf>,
     cooldown_seconds: u64,
     max_inspect_bytes: usize,
@@ -211,6 +212,7 @@ impl AlertManager {
             .unwrap_or_default();
         Self {
             webhook: settings.alert_webhook.clone(),
+            webhook_authorization: settings.alert_webhook_authorization.clone(),
             state_file: settings.alert_state_file.clone(),
             cooldown_seconds: settings.alert_cooldown_seconds,
             max_inspect_bytes: settings.max_inspect_bytes,
@@ -467,6 +469,9 @@ impl AlertManager {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        if let Some(authorization) = &self.webhook_authorization {
+            headers.insert(http::header::AUTHORIZATION, authorization.clone());
+        }
         let call = Outbound {
             method: Method::POST,
             uri: webhook.clone(),

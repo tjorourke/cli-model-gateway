@@ -46,7 +46,7 @@ repo_dir="$(cd "$config_dir/.." && pwd)"
 # env file wins over the environment, including an empty one (KEY=), which switches
 # that setting off.
 env_file="$HOME/.config/agentgateway/env"
-allowed_keys="ENTERPRISE_AGENTGATEWAY_LICENSE_KEY OPENROUTER_API_KEY SUBSCRIPTION_ROUTER_ALERT_WEBHOOK VERTEX_CLAUDE_PROJECT VERTEX_GEMINI_PROJECT VERTEX_REGION"
+allowed_keys="ENTERPRISE_AGENTGATEWAY_LICENSE_KEY OPENROUTER_API_KEY SUBSCRIPTION_ROUTER_ALERT_WEBHOOK SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN VERTEX_CLAUDE_PROJECT VERTEX_GEMINI_PROJECT VERTEX_REGION"
 
 refuse() {
   echo "run-agentgateway.sh: refusing to use $env_file: $1" >&2

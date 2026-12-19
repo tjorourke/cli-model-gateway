@@ -40,7 +40,7 @@ enum Reply {
 struct Sent {
     method: Method,
     uri: String,
-    content_type: Option<String>,
+    headers: http::HeaderMap,
     body: Vec<u8>,
 }
 
@@ -85,10 +85,7 @@ impl Transport for MockTransport {
         self.sent.lock().unwrap().push(Sent {
             method: call.method,
             uri: call.uri.to_string(),
-            content_type: call
-                .headers
-                .get(CONTENT_TYPE)
-                .map(|value| value.to_str().unwrap().to_owned()),
+            headers: call.headers,
             body: call.body,
         });
         std::future::poll_fn(|cx| {
@@ -1100,6 +1097,59 @@ fn webhook_ok() -> Arc<MockTransport> {
 }
 
 #[test]
+fn webhook_bearer_token_is_trimmed_and_redacted_on_failure() {
+    // Simulate a transport error that echoes the credential.
+    const MARKER: &str = "test-only-marker";
+    let config = serde_json::from_value(json!({"alertWebhookUrl": WEBHOOK})).unwrap();
+    let settings = Settings::from_config(config, |name| {
+        (name == "SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN").then(|| format!("  {MARKER}\n"))
+    })
+    .unwrap();
+    assert!(!format!("{settings:?}").contains(MARKER));
+    let transport = MockTransport::new(Reply::Fail(MARKER));
+    let plugin = SubscriptionRouter::with_transport(settings, transport.clone());
+    let env = exchange(&plugin, "high", error_response(401, "denied"));
+    let sent = transport.sent.lock().unwrap();
+    assert_eq!(sent[0].method, Method::POST);
+    let headers = &sent[0].headers;
+    assert_eq!(headers[CONTENT_TYPE], "application/json");
+    assert!(headers[http::header::AUTHORIZATION] == format!("Bearer {MARKER}"));
+    assert!(!format!("{headers:?}").contains(MARKER));
+    assert!(
+        env.logs()
+            .iter()
+            .any(|log| log.message.contains("alert webhook failed"))
+    );
+    assert!(env.logs().iter().all(|log| !log.message.contains(MARKER)));
+}
+
+#[test]
+fn webhook_omits_authorization_for_missing_or_blank_tokens() {
+    for value in [None, Some(""), Some(" \t\n ")] {
+        let config = serde_json::from_value(json!({"alertWebhookUrl": WEBHOOK})).unwrap();
+        let settings = Settings::from_config(config, |_| value.map(str::to_owned)).unwrap();
+        let transport = webhook_ok();
+        let plugin = SubscriptionRouter::with_transport(settings, transport.clone());
+        exchange(&plugin, "high", error_response(401, "denied"));
+        let sent = transport.sent.lock().unwrap();
+        assert!(!sent[0].headers.contains_key(http::header::AUTHORIZATION));
+    }
+}
+
+#[test]
+fn invalid_webhook_token_from_custom_env_is_redacted() {
+    let config = serde_json::from_value(
+        json!({"alertWebhookUrl": WEBHOOK, "alertWebhookTokenEnv": "MY_TOKEN"}),
+    )
+    .unwrap();
+    let error = Settings::from_config(config, |name| {
+        (name == "MY_TOKEN").then(|| "test-only-marker\ninvalid".to_owned())
+    })
+    .unwrap_err();
+    assert!(!format!("{error:?} {error}").contains("test-only-marker"));
+}
+
+#[test]
 fn a_401_raises_one_alert_and_keeps_the_body() {
     let transport = webhook_ok();
     let plugin = alert_plugin(transport.clone());
@@ -1114,7 +1164,7 @@ fn a_401_raises_one_alert_and_keeps_the_body() {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].method, Method::POST);
         assert_eq!(sent[0].uri, WEBHOOK);
-        assert_eq!(sent[0].content_type.as_deref(), Some("application/json"));
+        assert_eq!(sent[0].headers[CONTENT_TYPE], "application/json");
     }
     let payload = transport.json_body(0);
     assert_eq!(payload["event"], "auth_expiry");

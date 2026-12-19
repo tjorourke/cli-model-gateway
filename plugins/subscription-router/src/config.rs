@@ -118,6 +118,8 @@ pub struct Config {
     pub alert_webhook_url: Option<String>,
     /// Environment variable read for the webhook when `alertWebhookUrl` is unset.
     pub alert_webhook_url_env: String,
+    /// Name of the environment variable containing the optional Bearer token.
+    pub alert_webhook_token_env: String,
     /// File the alert dedup state is persisted to.
     pub alert_state_file: Option<String>,
     /// Re-alert a still-failing backend after this long. 0 alerts once until recovery.
@@ -150,6 +152,7 @@ impl Default for Config {
             auth_keywords: None,
             alert_webhook_url: None,
             alert_webhook_url_env: "SUBSCRIPTION_ROUTER_ALERT_WEBHOOK".into(),
+            alert_webhook_token_env: "SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN".into(),
             alert_state_file: None,
             alert_cooldown_seconds: 3600,
             callout_timeout_ms: 3000,
@@ -206,6 +209,7 @@ pub struct Settings {
     /// Lowercase.
     pub auth_keywords: Vec<String>,
     pub alert_webhook: Option<Uri>,
+    pub alert_webhook_authorization: Option<HeaderValue>,
     pub alert_state_file: Option<PathBuf>,
     pub alert_cooldown_seconds: u64,
     pub callout_timeout: Duration,
@@ -245,7 +249,7 @@ fn lowercase_keys(field: &str, map: HashMap<String, Tier>) -> Result<HashMap<Str
 }
 
 impl Settings {
-    /// Validates `config`. `env` resolves the webhook environment variable.
+    /// Validates `config`. `env` resolves the webhook environment variables.
     pub fn from_config(config: Config, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         if config.max_body_bytes == 0 {
             return Err(invalid("maxBodyBytes must be greater than 0"));
@@ -343,16 +347,32 @@ impl Settings {
             .map(|url| parse_url("quotaStatusUrl", &url))
             .transpose()?;
 
+        let webhook_env = |name: &str| {
+            let name = name.trim();
+            if name.is_empty() {
+                None
+            } else {
+                non_empty(env(name))
+            }
+        };
         let alert_webhook = match non_empty(config.alert_webhook_url) {
             Some(url) => Some(parse_url("alertWebhookUrl", &url)?),
             None => {
                 let name = config.alert_webhook_url_env.trim();
-                let value = if name.is_empty() { None } else { env(name) };
-                non_empty(value)
+                webhook_env(name)
                     .map(|url| parse_url(&format!("environment variable {name}"), &url))
                     .transpose()?
             }
         };
+
+        let alert_webhook_authorization = webhook_env(&config.alert_webhook_token_env)
+            .map(|token| {
+                let mut header = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+                    .map_err(|_| invalid("invalid alert webhook Bearer token"))?;
+                header.set_sensitive(true);
+                Ok::<_, Error>(header)
+            })
+            .transpose()?;
 
         Ok(Self {
             route_paths,
@@ -372,6 +392,7 @@ impl Settings {
             max_inspect_bytes: config.max_inspect_bytes,
             auth_keywords,
             alert_webhook,
+            alert_webhook_authorization,
             alert_state_file: non_empty(config.alert_state_file).map(PathBuf::from),
             alert_cooldown_seconds: config.alert_cooldown_seconds,
             callout_timeout: Duration::from_millis(config.callout_timeout_ms),
