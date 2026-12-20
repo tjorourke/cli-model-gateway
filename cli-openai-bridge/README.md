@@ -154,6 +154,7 @@ Errors use the OpenAI shape `{"error":{"message":"...","type":"...","code":"..."
 | 400 | Invalid JSON, missing or empty `messages`, missing `model` on `/v1/...`, model belongs to another provider |
 | 404 | Unknown path, or unknown model (`code: "model_not_found"`) |
 | 405 | Wrong method on a known path |
+| 499 | The client disconnected before the reply (client_closed), while queued or while the CLI ran. Not a 5xx, so agentgateway does not treat the backend as unhealthy |
 | 429 | The CLI reported a rate limit, quota or usage limit, or a local cap was exceeded |
 | 503 | Claude profile not configured (`claude_profile_not_configured`), closed by its usage gate (`claude_profile_gated`, `claude_usage_unavailable`) or an invalid profiles file (`claude_profiles_invalid`); not signed in, binary missing, timeout, browser launch failure, too much output (`cli_output_too_large`), full queue or deadline passed while queued (`bridge_busy`), wrong Gemini model (`gemini_model_mismatch`), wrong Grok model (`grok_model_mismatch`), grok.com needing a new login (`grok_relogin_required`) or any other CLI failure |
 

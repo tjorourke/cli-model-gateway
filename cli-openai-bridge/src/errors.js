@@ -22,5 +22,10 @@ export const notFound = (message, code = 'not_found') =>
 export const rateLimited = (message, code = 'rate_limit_exceeded') =>
   new HttpError(429, message, 'rate_limit_error', code);
 
+// 499 (client closed request): the caller went away, so this is not a backend
+// failure and must not count as 5xx for agentgateway health/eviction.
+export const clientClosed = (message, code = 'client_closed') =>
+  new HttpError(499, message, 'invalid_request_error', code);
+
 export const unavailable = (message, code = 'cli_error') =>
   new HttpError(503, message, 'server_error', code);

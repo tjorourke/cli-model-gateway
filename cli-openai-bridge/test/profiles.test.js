@@ -689,7 +689,7 @@ describe('fail closed while waiting and on errors', () => {
       assert.equal((await request).name, 'AbortError');
       await new Promise((resolve) => setTimeout(resolve, 50));
       finishPoll({ ok: true, reading: { fiveHourPct: 10, sevenDayPct: 10, extraUsageEnabled: false } });
-      await waitFor(() => bridge.logs.some((line) => / POST \/claude\/slow\/v1\/chat\/completions .*status=503/.test(line)), 'the request log line');
+      await waitFor(() => bridge.logs.some((line) => / POST \/claude\/slow\/v1\/chat\/completions .*status=499/.test(line)), 'the request log line');
       assert.equal(calls.length, 0, 'no CLI run for a client that already left');
       // The profile itself is open: a client that stays gets its answer.
       assert.equal((await bridge.chat('/claude/slow/v1/chat/completions')).status, 200);

@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { rateLimited, unavailable } from './errors.js';
+import { clientClosed, rateLimited, unavailable } from './errors.js';
 import { MODELS } from './models.js';
 
 // Classification only looks at stderr and structured error fields, never at answer text.
@@ -258,7 +258,7 @@ function failure(provider, result, detail = '') {
     return unavailable(`${name} CLI could not be started`, 'cli_spawn_failed');
   }
   if (result.timedOut) return unavailable(`${name} CLI timed out and was stopped`, 'cli_timeout');
-  if (result.aborted) return unavailable(`${name} CLI was stopped because the client disconnected`, 'client_closed');
+  if (result.aborted) return clientClosed(`${name} CLI was stopped because the client disconnected`, 'client_closed');
   if (result.overflow) return unavailable(`${name} CLI produced too much output and was stopped`, 'cli_output_too_large');
   if (RATE_LIMIT_RE.test(text)) {
     return rateLimited(`${name} CLI reported a rate limit or usage limit`, 'rate_limit_exceeded');

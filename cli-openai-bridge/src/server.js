@@ -8,7 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Caps } from './caps.js';
 import { complete, terminateActive } from './cli.js';
-import { HttpError, badRequest, notFound, rateLimited, unavailable } from './errors.js';
+import { HttpError, badRequest, clientClosed, notFound, rateLimited, unavailable } from './errors.js';
 import { Limiter, QueueFullError } from './limiter.js';
 import { MODELS, PROVIDERS, listModels, resolveModel } from './models.js';
 import { Profiles } from './profiles.js';
@@ -148,13 +148,13 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     res.on('close', () => {
       if (!res.writableEnded) abort.abort();
     });
-    const clientClosed = () => new HttpError(503, 'Client disconnected before the request ran', 'server_error', 'client_closed');
+    const clientGone = () => clientClosed('Client disconnected before the request ran');
 
     let profile = null;
     if (MODELS[model].provider === 'claude') {
       profile = profiles.resolve(profileName);
       await profiles.admit(profile);
-      if (abort.signal.aborted) throw clientClosed();
+      if (abort.signal.aborted) throw clientGone();
     }
     // CLI options of the profile as it is defined when the run starts.
     const cliOptionsFor = (current) => ({
@@ -176,7 +176,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
         if (remaining <= 0) {
           throw unavailable('The request waited in the bridge queue for too long, try again later', 'bridge_busy');
         }
-        if (abort.signal.aborted) throw clientClosed();
+        if (abort.signal.aborted) throw clientGone();
         // The gate again, against the profile's current definition, which the run then uses.
         const cliOptions = profile ? cliOptionsFor(profiles.check(profile)) : {};
         if (!caps.tryAcquire(model)) throw capExceeded(model);
@@ -188,7 +188,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
       if (error instanceof QueueFullError) {
         throw unavailable('The bridge queue is full, try again later', 'bridge_busy');
       }
-      if (abort.signal.aborted && !(error instanceof HttpError)) throw clientClosed();
+      if (abort.signal.aborted && !(error instanceof HttpError)) throw clientGone();
       throw error;
     }
 

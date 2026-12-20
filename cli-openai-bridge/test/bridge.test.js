@@ -764,7 +764,7 @@ describe('failure modes needing their own server', () => {
       await sleep(100);
       abort.abort();
       await assert.rejects(second);
-      await waitFor(() => app.logs.some((line) => line.includes('status=503')));
+      await waitFor(() => app.logs.some((line) => line.includes('status=499')));
       release();
       assert.equal((await first).status, 200);
       assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).hits['gemini-carbon'].length, 1);
