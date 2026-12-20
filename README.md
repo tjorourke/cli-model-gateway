@@ -4,6 +4,14 @@ My scripts use my Gemini, Claude, Codex and Grok subscriptions through one OpenA
 
 The supplied config is for Solo Enterprise for agentgateway. I run the gateway in OrbStack for automatic tier selection, quota checks and login alerts. You can also run it directly on macOS without the plugin. Open-source agentgateway can use the same [bridge endpoints](cli-openai-bridge/README.md) with its own config.
 
+## Documentation
+
+- [Setup guide for macOS](docs/setup.md)
+- [Routing Vertex AI through a corporate gateway](docs/vertex-corporate-gateway.md)
+- [Rendered native config example](agentgateway/agentgateway.rendered.example.yaml)
+- [Claude profiles example](claude-profiles.example.json)
+- [Agent skill for setting up the gateway](skills/setup-subscription-model-gateway/SKILL.md)
+
 ## Architecture
 
 ![Architecture overview](docs/architecture.svg)
