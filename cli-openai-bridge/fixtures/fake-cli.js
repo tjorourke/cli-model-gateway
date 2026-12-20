@@ -187,6 +187,22 @@ switch (scenario) {
   case 'slow':
     await sleep(250);
     break;
+  case 'stream-slow':
+    for (let i = 0; i < 8; i += 1) {
+      await sleep(80);
+      if (provider === 'claude') {
+        process.stdout.write(JSON.stringify({ type: 'stream_event', index: i }) + '\n');
+      } else {
+        process.stderr.write('progress ' + i + '\n');
+      }
+    }
+    break;
+  case 'runaway-stream':
+    for (let i = 0; i < 200; i += 1) {
+      await sleep(80);
+      process.stderr.write('tick ' + i + '\n');
+    }
+    break;
   case 'grok-relogin':
     failJson(41, 'relogin_required', 'cloudflare_challenge');
     await sleep(60_000);

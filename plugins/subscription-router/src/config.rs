@@ -87,6 +87,12 @@ pub struct Config {
     pub max_body_bytes: usize,
     /// Tier -> upstream model name. Unset tiers map to their own name.
     pub tier_models: HashMap<Tier, String>,
+    /// Tier -> upstream model name for requests carrying `tools` (without Anthropic auth).
+    pub tool_tier_models: HashMap<Tier, String>,
+    /// Tier -> upstream model name for requests carrying `tools` and Anthropic client auth.
+    pub oauth_tool_tier_models: HashMap<Tier, String>,
+    /// Extra model aliases (lowercase model name -> tier), checked before built-in Claude aliases.
+    pub model_aliases: HashMap<String, Tier>,
     /// Extra `X-Task-Kind` values, merged over the built-in table.
     pub task_kind_tiers: HashMap<String, Tier>,
     /// `X-Caller` value -> tier.
@@ -134,9 +140,16 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            route_paths: vec!["/v1/chat/completions".into(), "/v1/responses".into()],
-            max_body_bytes: 2 * 1024 * 1024,
+            route_paths: vec![
+                "/v1/chat/completions".into(),
+                "/v1/responses".into(),
+                "/v1/messages".into(),
+            ],
+            max_body_bytes: 16 * 1024 * 1024,
             tier_models: HashMap::new(),
+            tool_tier_models: HashMap::new(),
+            oauth_tool_tier_models: HashMap::new(),
+            model_aliases: HashMap::new(),
             task_kind_tiers: HashMap::new(),
             caller_tiers: HashMap::new(),
             short_prompt_chars: 300,
@@ -192,6 +205,10 @@ pub struct Settings {
     pub route_paths: Vec<String>,
     pub max_body_bytes: usize,
     pub tier_models: TierModels,
+    pub tool_tier_models: HashMap<Tier, String>,
+    pub oauth_tool_tier_models: HashMap<Tier, String>,
+    /// Keys are lowercase.
+    pub model_aliases: HashMap<String, Tier>,
     /// Keys are lowercase.
     pub task_kind_tiers: HashMap<String, Tier>,
     /// Keys are lowercase.
@@ -313,6 +330,23 @@ impl Settings {
             low: tier_model(Tier::Low)?,
         };
 
+        let validate_tier_map =
+            |field: &str, map: HashMap<Tier, String>| -> Result<HashMap<Tier, String>> {
+                let mut out = HashMap::with_capacity(map.len());
+                for (tier, model) in map {
+                    let model = model.trim().to_owned();
+                    if model.is_empty() {
+                        return Err(invalid(format!("{field}.{} must not be empty", tier.as_str())));
+                    }
+                    out.insert(tier, model);
+                }
+                Ok(out)
+            };
+        let tool_tier_models = validate_tier_map("toolTierModels", config.tool_tier_models)?;
+        let oauth_tool_tier_models =
+            validate_tier_map("oauthToolTierModels", config.oauth_tool_tier_models)?;
+        let model_aliases = lowercase_keys("modelAliases", config.model_aliases)?;
+
         let mut task_kind_tiers: HashMap<String, Tier> = DEFAULT_TASK_KINDS
             .iter()
             .map(|(kind, tier)| ((*kind).to_owned(), *tier))
@@ -378,6 +412,9 @@ impl Settings {
             route_paths,
             max_body_bytes: config.max_body_bytes,
             tier_models,
+            tool_tier_models,
+            oauth_tool_tier_models,
+            model_aliases,
             task_kind_tiers,
             caller_tiers,
             short_prompt_chars: config.short_prompt_chars,
@@ -398,5 +435,59 @@ impl Settings {
             callout_timeout: Duration::from_millis(config.callout_timeout_ms),
             backend_property: config.backend_property,
         })
+    }
+
+    /// Maps Claude model names (and any configured `modelAliases`) to a tier.
+    /// Strips an optional context-window suffix such as `[1m]`.
+    pub fn resolve_model_alias(&self, model: &str) -> Option<Tier> {
+        let lower = model.trim().to_ascii_lowercase();
+        if let Some(&tier) = self.model_aliases.get(&lower) {
+            return Some(tier);
+        }
+        let normalized = match lower.split_once('[') {
+            Some((base, _)) if lower.ends_with(']') => base.trim(),
+            _ => lower.as_str(),
+        };
+        if let Some(&tier) = self.model_aliases.get(normalized) {
+            return Some(tier);
+        }
+        if normalized == "haiku" || normalized.starts_with("claude-haiku-") {
+            Some(Tier::Low)
+        } else if normalized == "sonnet" || normalized.starts_with("claude-sonnet-") {
+            Some(Tier::Medium)
+        } else if normalized == "opus" || normalized.starts_with("claude-opus-") {
+            Some(Tier::High)
+        } else if normalized == "fable" || normalized.starts_with("claude-fable-") {
+            Some(Tier::SuperHigh)
+        } else {
+            None
+        }
+    }
+
+    /// True when tool-bearing requests have dedicated tool or OAuth-tool tier targets.
+    pub fn has_tool_tier_routing(&self) -> bool {
+        !self.tool_tier_models.is_empty() || !self.oauth_tool_tier_models.is_empty()
+    }
+
+    /// Picks the upstream model for `tier`, preferring OAuth-tool or tool tiers
+    /// when `has_tools` is true and those maps are configured.
+    /// Returns `(target_model, used_tool_tier)`.
+    pub fn target_for_tier(
+        &self,
+        tier: Tier,
+        has_tools: bool,
+        has_anthropic_auth: bool,
+    ) -> (&str, bool) {
+        if has_tools {
+            if has_anthropic_auth
+                && let Some(model) = self.oauth_tool_tier_models.get(&tier)
+            {
+                return (model.as_str(), true);
+            }
+            if let Some(model) = self.tool_tier_models.get(&tier) {
+                return (model.as_str(), true);
+            }
+        }
+        (self.tier_models.get(tier), false)
     }
 }

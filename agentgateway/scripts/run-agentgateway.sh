@@ -46,7 +46,7 @@ repo_dir="$(cd "$config_dir/.." && pwd)"
 # env file wins over the environment, including an empty one (KEY=), which switches
 # that setting off.
 env_file="$HOME/.config/agentgateway/env"
-allowed_keys="ENTERPRISE_AGENTGATEWAY_LICENSE_KEY OPENROUTER_API_KEY SUBSCRIPTION_ROUTER_ALERT_WEBHOOK SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN VERTEX_CLAUDE_PROJECT VERTEX_GEMINI_PROJECT VERTEX_REGION"
+allowed_keys="ENTERPRISE_AGENTGATEWAY_LICENSE_KEY OPENROUTER_API_KEY SUBSCRIPTION_ROUTER_ALERT_WEBHOOK SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN VERTEX_CLAUDE_PROJECT VERTEX_GEMINI_PROJECT VERTEX_REGION MCP_TARGET_URL MCP_TARGET_NAME MCP_TARGETS_FILE"
 
 refuse() {
   echo "run-agentgateway.sh: refusing to use $env_file: $1" >&2
@@ -289,6 +289,30 @@ render_config() {
   replace_literal "$REPLY" "__HOME__" "$runtime_home"
   replace_literal "$REPLY" "__REPO_DIR__" "$runtime_repo"
   render_vertex "$REPLY" "$source"
+  local mcp_targets="" mcp_file="${MCP_TARGETS_FILE:-$HOME/.config/agentgateway/mcp-targets.yaml}"
+  if [[ -n "${MCP_TARGETS_FILE:-}" ]]; then
+    mcp_file="${MCP_TARGETS_FILE/#~/$HOME}"
+    [[ -f "$mcp_file" && -r "$mcp_file" && -s "$mcp_file" ]] || refuse "MCP_TARGETS_FILE ($mcp_file) is missing, unreadable or empty"
+    mcp_targets="$(<"$mcp_file")"
+  elif [[ -f "$mcp_file" && -r "$mcp_file" && -s "$mcp_file" ]]; then
+    mcp_targets="$(<"$mcp_file")"
+  elif [[ -n "${MCP_TARGET_URL:-}" ]]; then
+    local raw_name="${MCP_TARGET_NAME:-remote}" raw_url="$MCP_TARGET_URL" nl=$'\n'
+    [[ "$raw_name" != *"$nl"* && "$raw_url" != *"$nl"* ]] || refuse "MCP_TARGET_NAME and MCP_TARGET_URL must be single-line values"
+    local q_name q_url dq='"'
+    q_name="${raw_name//\\/\\\\}"
+    q_name="${q_name//$dq/\\$dq}"
+    q_url="${raw_url//\\/\\\\}"
+    q_url="${q_url//$dq/\\$dq}"
+    printf -v mcp_targets '    - name: "%s"\n      mcp:\n        host: "%s"' "$q_name" "$q_url"
+  fi
+  if [[ -n "$mcp_targets" ]]; then
+    local mcp_block
+    printf -v mcp_block 'mcp:\n  gateways:\n    - mcp\n  prefixMode: conditional\n  failureMode: failOpen\n  targets:\n%s' "$mcp_targets"
+    replace_literal "$REPLY" "__MCP_BLOCK__" "$mcp_block"
+  else
+    REPLY="$(printf '%s\n' "$REPLY" | sed '/^# BEGIN mcp$/,/^# END mcp$/d' | cat -s)"
+  fi
   partial="$target.partial.$$"
   printf '%s\n' "$REPLY" > "$partial"
   chmod 600 "$partial"

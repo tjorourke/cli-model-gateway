@@ -86,10 +86,10 @@ const assertError = (result, status, code) => {
 };
 
 const INHERITED_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR ?? null;
-const JSON_ARGS = ['-p', '--model', 'sonnet', '--output-format', 'json', '--tools', '', '--no-session-persistence', '--strict-mcp-config'];
 const STREAM_ARGS = [
-  '-p', '--model', 'sonnet', '--output-format', 'stream-json', '--verbose', '--tools', '', '--no-session-persistence', '--strict-mcp-config',
+  '-p', '--model', 'sonnet', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--no-session-persistence', '--strict-mcp-config',
 ];
+const JSON_ARGS = STREAM_ARGS;
 
 describe('profile file parsing', () => {
   test('expandHome expands only a leading ~', () => {

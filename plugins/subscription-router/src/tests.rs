@@ -259,11 +259,11 @@ fn empty_and_null_config_work() {
     assert!(SubscriptionRouter::new(json!({})).is_ok());
     assert!(SubscriptionRouter::new(Value::Null).is_ok());
     let defaults = settings(json!({}));
-    assert_eq!(defaults.max_body_bytes, 2 * 1024 * 1024);
+    assert_eq!(defaults.max_body_bytes, 16 * 1024 * 1024);
     assert_eq!(defaults.quota_ttl, Duration::from_secs(30));
     assert_eq!(
         defaults.route_paths,
-        ["/v1/chat/completions", "/v1/responses"]
+        ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     );
     assert!(defaults.alert_webhook.is_none());
     for keyword in [
@@ -614,7 +614,6 @@ fn only_post_to_the_route_paths_is_inspected() {
     let body = r#"{"model":"auto"}"#;
     for request in [
         post("/v1/embeddings", body, &[]),
-        post("/v1/messages", body, &[]),
         post("/v1/chat/completions/extra", body, &[]),
         TestRequest::new(Method::GET, "/v1/chat/completions").body(body.as_bytes().to_vec()),
         TestRequest::new(Method::PUT, "/v1/responses").body(body.as_bytes().to_vec()),
@@ -665,14 +664,23 @@ fn oversized_bodies_pass_through_untouched() {
 }
 
 #[test]
-fn default_limit_is_two_mebibytes() {
+fn default_limit_is_sixteen_mebibytes() {
     let plugin = plugin(json!({}));
-    let padding = "p".repeat(2 * 1024 * 1024);
+    let padding = "p".repeat(16 * 1024 * 1024);
     let big = format!(r#"{{"model":"auto","input":"{padding}"}}"#);
     let mut env = TestEnvironment::new();
     let state = run(&plugin, &mut env, chat(&big, &[("x-task-kind", "plan")]));
     assert!(env.request_body() == big.as_bytes());
     assert!(state.tier.is_none());
+}
+
+#[test]
+fn tool_choice_without_tools_does_not_route_to_tool_tiers() {
+    assert!(!crate::routing::has_tools(&json!({"tools": [], "tool_choice": "auto"})));
+    assert!(!crate::routing::has_tools(&json!({"tool_choice": "auto"})));
+    assert!(!crate::routing::has_tools(&json!({"tools": [{"name": "x"}], "tool_choice": "none"})));
+    assert!(!crate::routing::has_tools(&json!({"tools": [{"name": "x"}], "tool_choice": {"type": "none"}})));
+    assert!(crate::routing::has_tools(&json!({"tools": [{"name": "x"}], "tool_choice": "auto"})));
 }
 
 // --- feature B: quota gating ---------------------------------------------------
@@ -1721,4 +1729,171 @@ fn replay_keeps_the_split_frame_and_unread_trailers() {
     assert!(output.complete);
     assert_eq!(output.data, b"abcdeflast");
     assert_eq!(output.trailers, Some(trailers));
+}
+
+
+
+fn messages_request(path: &str, body: Value, headers: &[(&str, &str)]) -> TestRequest {
+    let mut req = TestRequest::new(Method::POST, path)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(body.to_string().into_bytes());
+    for (name, value) in headers {
+        req = req.header(
+            HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_str(value).unwrap(),
+        );
+    }
+    req
+}
+
+fn tool_routing_config() -> Value {
+    json!({
+        "toolTierModels": {
+            "super-high": "tools-super-high",
+            "high": "tools-high",
+            "medium": "tools-medium",
+            "low": "tools-low"
+        },
+        "oauthToolTierModels": {
+            "super-high": "oauth-tools-super-high",
+            "high": "oauth-tools-high",
+            "medium": "oauth-tools-medium",
+            "low": "oauth-tools-low"
+        }
+    })
+}
+
+#[test]
+fn messages_path_routes_auto_with_query_string() {
+    let plugin = plugin_with(json!({}), MockTransport::new(Reply::Fail("unused")));
+    let mut env = TestEnvironment::new();
+    let req = messages_request(
+        "/v1/messages?beta=true",
+        json!({
+            "model": "auto",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "plan the architecture"}]
+        }),
+        &[("x-task-kind", "plan")],
+    );
+    let state = run(&plugin, &mut env, req);
+    assert_eq!(model_of(&env), "super-high");
+    block_on(env.run_response(&plugin, state, TestResponse::new(StatusCode::OK))).unwrap();
+    assert_eq!(
+        env.response_headers().get(&TIER_HEADER).and_then(|v| v.to_str().ok()),
+        Some("super-high")
+    );
+}
+
+#[test]
+fn claude_model_aliases_map_to_tiers_and_strip_context_suffix() {
+    let plugin = plugin_with(json!({}), MockTransport::new(Reply::Fail("unused")));
+    let cases = [
+        ("claude-haiku-4-5", "low"),
+        ("haiku", "low"),
+        ("claude-sonnet-5-5", "medium"),
+        ("sonnet[1m]", "medium"),
+        ("claude-opus-5-5", "high"),
+        ("opus", "high"),
+        ("claude-fable-5-2", "super-high"),
+        ("fable[1m]", "super-high"),
+    ];
+    for (incoming, expected) in cases {
+        let mut env = TestEnvironment::new();
+        let req = messages_request(
+            "/v1/messages",
+            json!({
+                "model": incoming,
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            &[],
+        );
+        let state = run(&plugin, &mut env, req);
+        assert_eq!(model_of(&env), expected, "alias {incoming}");
+        block_on(env.run_response(&plugin, state, TestResponse::new(StatusCode::OK))).unwrap();
+        assert_eq!(
+            env.response_headers().get(&TIER_HEADER).and_then(|v| v.to_str().ok()),
+            Some(expected),
+            "tier header for {incoming}"
+        );
+    }
+}
+
+#[test]
+fn tool_requests_split_between_oauth_tools_and_api_tools() {
+    let plugin = plugin_with(tool_routing_config(), MockTransport::new(Reply::Fail("unused")));
+    let tools = json!([{"name": "get_weather", "input_schema": {"type": "object"}}]);
+
+    let mut env = TestEnvironment::new();
+    let req = messages_request(
+        "/v1/messages?beta=true",
+        json!({"model": "claude-sonnet-5-5", "max_tokens": 64, "messages": [], "tools": tools}),
+        &[("authorization", "Bearer sk-ant-oat01-example")],
+    );
+    let state = run(&plugin, &mut env, req);
+    assert_eq!(model_of(&env), "oauth-tools-medium");
+    block_on(env.run_response(&plugin, state, TestResponse::new(StatusCode::OK))).unwrap();
+    assert_eq!(
+        env.response_headers().get(&TIER_HEADER).and_then(|v| v.to_str().ok()),
+        Some("medium")
+    );
+
+    let mut env = TestEnvironment::new();
+    let req = messages_request(
+        "/v1/messages",
+        json!({"model": "fable[1m]", "max_tokens": 64, "messages": [], "tools": tools}),
+        &[("x-api-key", "sk-ant-api03-example")],
+    );
+    run(&plugin, &mut env, req);
+    assert_eq!(model_of(&env), "oauth-tools-super-high");
+
+    let mut env = TestEnvironment::new();
+    let req = messages_request(
+        "/v1/messages",
+        json!({"model": "medium", "max_tokens": 64, "messages": [], "tools": tools}),
+        &[("authorization", "Bearer mock-key")],
+    );
+    run(&plugin, &mut env, req);
+    assert_eq!(model_of(&env), "tools-medium");
+
+    let mut env = TestEnvironment::new();
+    let req = messages_request(
+        "/v1/messages",
+        json!({"model": "claude-sonnet-5-5", "max_tokens": 64, "messages": [], "tools": []}),
+        &[("authorization", "Bearer sk-ant-oat01-example")],
+    );
+    run(&plugin, &mut env, req);
+    assert_eq!(model_of(&env), "medium");
+
+    let mut env = TestEnvironment::new();
+    let req = messages_request(
+        "/v1/messages",
+        json!({"model": "claude-haiku-4-5", "max_tokens": 64, "messages": [], "tool_choice": {"type": "none"}}),
+        &[],
+    );
+    run(&plugin, &mut env, req);
+    assert_eq!(model_of(&env), "low");
+}
+
+#[test]
+fn tool_routed_requests_are_not_gated_by_cli_profile_exhaustion() {
+    let mut cfg = quota_config();
+    cfg["toolTierModels"] = json!({"medium": "tools-medium"});
+    let payload = serde_json::to_vec(&profiles(99.0, 99.0)).unwrap();
+    let transport = MockTransport::new(Reply::Ok(200, payload));
+    let plugin = plugin_with(cfg, transport);
+    let mut env = TestEnvironment::new();
+    let req = messages_request(
+        "/v1/messages",
+        json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 64,
+            "messages": [],
+            "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}]
+        }),
+        &[],
+    );
+    run(&plugin, &mut env, req);
+    assert_eq!(model_of(&env), "tools-medium");
 }

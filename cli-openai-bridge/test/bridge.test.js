@@ -163,7 +163,7 @@ describe('bridge', () => {
     assert.equal(status, 200);
     assert.equal(json.model, 'claude-opus');
     assert.deepEqual(info.args, [
-      '-p', '--model', 'opus', '--output-format', 'json', '--tools', '', '--no-session-persistence', '--strict-mcp-config',
+      '-p', '--model', 'opus', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--no-session-persistence', '--strict-mcp-config',
     ]);
     assert.equal(info.args.includes('--mcp-config'), false);
     assert.deepEqual(json.usage, { prompt_tokens: 13, completion_tokens: 7, total_tokens: 20 });
@@ -550,6 +550,111 @@ describe('failure modes needing their own server', () => {
       for (const model of ['gemini-neon', 'claude-sonnet', 'codex-astra', 'grok-web-expert']) {
         assertError(await chat(app, '/v1/chat/completions', chatBody(model)), 503, 'cli_not_found');
       }
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('claude and codex default to an 840 s hard cap (with 180 s idle timeout), while gemini-web and grok-web stay at 120 s', async () => {
+    const seen = [];
+    // Answers in each CLI's own format: claude prints a JSON result, codex writes its -o file.
+    const run = async (options) => {
+      seen.push(options.timeoutMs);
+      const base = { code: 0, signal: null, stderr: '', timedOut: false, aborted: false, overflow: false, spawnError: null };
+      if (options.provider === 'claude') return { ...base, stdout: JSON.stringify({ type: 'result', result: 'ok', is_error: false }) };
+      if (options.provider === 'codex') {
+        const { writeFile } = await import('node:fs/promises');
+        await writeFile(options.args[options.args.indexOf('-o') + 1], 'ok\n');
+        return { ...base, stdout: '' };
+      }
+      if (options.provider === 'grok') return { ...base, stdout: JSON.stringify({ ok: true, model: options.args[1], response: 'ok' }) };
+      return okRun()(options);
+    };
+    const app = await launch({}, { run });
+    try {
+      const cases = [
+        ['/claude/v1/chat/completions', 'claude-sonnet', 840_000],
+        ['/codex/v1/chat/completions', 'codex-astra', 840_000],
+        ['/gemini/v1/chat/completions', 'gemini-neon', 120_000],
+        ['/grok/v1/chat/completions', 'grok-web-expert', 120_000],
+      ];
+      for (const [route, model, expected] of cases) {
+        seen.length = 0;
+        assert.equal((await app.post(route, chatBody(model))).status, 200, model);
+        assert.equal(seen.length, 1, model);
+        assert.ok(seen[0] > expected - 5000 && seen[0] <= expected, model + ' got ' + seen[0]);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('BRIDGE_HEAVY_TIMEOUT_MS changes only claude and codex, and BRIDGE_TIMEOUT_MS overrides every provider', async () => {
+    const seen = [];
+    // Answers in each CLI's own format: claude prints a JSON result, codex writes its -o file.
+    const run = async (options) => {
+      seen.push(options.timeoutMs);
+      const base = { code: 0, signal: null, stderr: '', timedOut: false, aborted: false, overflow: false, spawnError: null };
+      if (options.provider === 'claude') return { ...base, stdout: JSON.stringify({ type: 'result', result: 'ok', is_error: false }) };
+      if (options.provider === 'codex') {
+        const { writeFile } = await import('node:fs/promises');
+        await writeFile(options.args[options.args.indexOf('-o') + 1], 'ok\n');
+        return { ...base, stdout: '' };
+      }
+      if (options.provider === 'grok') return { ...base, stdout: JSON.stringify({ ok: true, model: options.args[1], response: 'ok' }) };
+      return okRun()(options);
+    };
+    for (const [env, claude, gemini] of [
+      [{ BRIDGE_HEAVY_TIMEOUT_MS: '5000' }, 5000, 120_000],
+      [{ BRIDGE_TIMEOUT_MS: '2000', BRIDGE_HEAVY_TIMEOUT_MS: '5000' }, 2000, 2000],
+    ]) {
+      const app = await launch(env, { run });
+      try {
+        seen.length = 0;
+        assert.equal((await app.post('/codex/v1/chat/completions', chatBody('codex-astra'))).status, 200);
+        assert.ok(seen[0] > claude - 1000 && seen[0] <= claude, 'codex got ' + seen[0]);
+        seen.length = 0;
+        assert.equal((await app.post('/gemini/v1/chat/completions', chatBody('gemini-neon'))).status, 200);
+        assert.ok(seen[0] > gemini - 1000 && seen[0] <= gemini, 'gemini got ' + seen[0]);
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
+  test('idle timeout: active output resets timer and succeeds past BRIDGE_IDLE_TIMEOUT_MS', async () => {
+    const app = await launch({ BRIDGE_IDLE_TIMEOUT_MS: '250', BRIDGE_MAX_TIMEOUT_MS: '4000' });
+    try {
+      const started = Date.now();
+      const result = await chat(app, '/claude/v1/chat/completions', chatBody('claude-sonnet', '[[fake:stream-slow]]'));
+      assert.equal(result.status, 200);
+      assert.ok(Date.now() - started >= 500, 'should run longer than idle timeout while streaming');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('idle timeout: silent hang is killed at BRIDGE_IDLE_TIMEOUT_MS well before hard cap', async () => {
+    const app = await launch({ BRIDGE_IDLE_TIMEOUT_MS: '250', BRIDGE_MAX_TIMEOUT_MS: '5000' });
+    try {
+      const started = Date.now();
+      const result = await chat(app, '/claude/v1/chat/completions', chatBody('claude-sonnet', '[[fake:hang]]'));
+      assertError(result, 503, 'cli_timeout');
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 2500, 'silent hang should be stopped by idle timer, took ' + elapsed + 'ms');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('idle timeout: hard cap BRIDGE_MAX_TIMEOUT_MS still bounds a runaway streaming process', async () => {
+    const app = await launch({ BRIDGE_IDLE_TIMEOUT_MS: '300', BRIDGE_MAX_TIMEOUT_MS: '600' });
+    try {
+      const started = Date.now();
+      const result = await chat(app, '/codex/v1/chat/completions', chatBody('codex-astra', '[[fake:runaway-stream]]'));
+      assertError(result, 503, 'cli_timeout');
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed >= 500 && elapsed < 3000, 'hard cap should kill runaway process promptly, took ' + elapsed + 'ms');
     } finally {
       await app.close();
     }

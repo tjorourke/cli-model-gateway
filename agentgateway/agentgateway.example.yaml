@@ -35,9 +35,9 @@
 #     is the flagship tier: Claude Fable on both Claude accounts first (the bridge model
 #     claude-fable-5-2), then codex-astra, vertex-opus, OpenRouter and grok-web. high
 #     stays on Opus, so everyday work does not use the Fable allowance.
-#   - A 429 or 5xx evicts a target for 600s, the same as requestTimeout, and the retry
-#     policy moves the request to the next priority. retry.attempts is 15: two
-#     attempts for each of the 8 priorities of the longest tier (low).
+#   - A 429 or 5xx evicts a target for 900s, the same as requestTimeout, and the retry
+#     policy moves the request to the next priority. retry.backoff is 1s, so the
+#     eviction is in place before the retry picks a target. retry.attempts is 15.
 
 # Native listeners use loopback. Compose publishes the container ports on loopback only.
 config:
@@ -61,10 +61,21 @@ gateways:
   ui:
     bindAddress: __BIND_ADDRESS__
     port: 18791
+  # Dedicated gateway for the native MCP hub (/mcp and /sse).
+  mcp:
+    bindAddress: __BIND_ADDRESS__
+    port: 18792
 
 ui:
   gateways:
     - ui
+
+# BEGIN mcp
+# Optional native MCP hub on port 18792 (/mcp and /sse). Rendered by
+# run-agentgateway.sh when ~/.config/agentgateway/mcp-targets.yaml exists
+# or MCP_TARGET_URL is set.
+__MCP_BLOCK__
+# END mcp
 
 llm:
   gateways:
@@ -92,16 +103,29 @@ llm:
           alertStateFile: __HOME__/.config/agentgateway/alert-state.json
           alertWebhookUrlEnv: SUBSCRIPTION_ROUTER_ALERT_WEBHOOK
           alertCooldownSeconds: 0
+          toolTierModels:
+            super-high: tools-super-high
+            high: tools-high
+            medium: tools-medium
+            low: tools-low
+          oauthToolTierModels:
+            super-high: oauth-tools-super-high
+            high: oauth-tools-high
+            medium: oauth-tools-medium
+            low: oauth-tools-low
     # END subscription-router
     retry:
       attempts: 15
       codes: [429, 500, 502, 503, 504]
-    # Timeout hierarchy: the bridge stops a CLI after 120s (BRIDGE_TIMEOUT_MS) and
-    # answers 503, each backend attempt may take 150s, and the whole request,
-    # across all retries, may take 600s.
+      # Short pause before each retry, so the eviction worker has moved the failed
+      # target out of the active set and the retry goes to the next priority.
+      backoff: 1s
+    # Timeout hierarchy: the bridge stops claude and codex after 180s idle (840s hard cap) and gemini-web
+    # and grok-web after 120s, and answers 503; each backend attempt may take 330s,
+    # and the whole request, across all retries, may take 900s.
     timeout:
-      requestTimeout: 600s
-      backendRequestTimeout: 150s
+      requestTimeout: 900s
+      backendRequestTimeout: 870s
 
   # One entry per backend model. Remove the entries of a backend you do not use,
   # together with the failover targets that name them under virtualModels.
@@ -119,7 +143,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: gemini-neon
@@ -134,7 +158,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: gemini-hydrogen
@@ -149,7 +173,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # --- cli-openai-bridge: Claude CLI -------------------------------------
@@ -165,7 +189,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: claude-sonnet
@@ -180,7 +204,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: claude-fable
@@ -195,7 +219,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # --- cli-openai-bridge: Claude CLI, profile "primary" -------------------------
@@ -211,7 +235,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: claude-primary-sonnet
@@ -226,7 +250,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: claude-primary-fable
@@ -241,7 +265,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # --- cli-openai-bridge: Claude CLI, profile "secondary" -------------------------
@@ -257,7 +281,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: claude-secondary-sonnet
@@ -272,7 +296,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: claude-secondary-fable
@@ -287,7 +311,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # --- cli-openai-bridge: Codex CLI --------------------------------------
@@ -303,7 +327,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # --- cli-openai-bridge: grok-web (grok.com), last failover priority ------
@@ -319,7 +343,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: grok-web-fast
@@ -334,8 +358,35 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
+
+    # --- Anthropic native OAuth / API-key passthrough (tool-capable) -------
+    # No apiKey is configured: agentgateway forwards the client's own Claude
+    # OAuth token (Authorization: Bearer sk-ant-oat...) or Anthropic API key.
+    - name: anthropic-oauth-fable
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-fable-5-2
+
+    - name: anthropic-oauth-opus
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-opus-5-5
+
+    - name: anthropic-oauth-sonnet
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-sonnet-5-5
+
+    - name: anthropic-oauth-haiku
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-haiku-4-5
 
     # --- Google Vertex AI (optional, after the subscriptions, before OpenRouter) ---
     # Claude on Vertex, kept only when VERTEX_CLAUDE_PROJECT is set (see env.example).
@@ -353,7 +404,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: vertex-sonnet
@@ -369,7 +420,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: vertex-haiku
@@ -385,7 +436,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # Gemini on Vertex (publisher prefix google/), kept only when VERTEX_GEMINI_PROJECT
@@ -403,7 +454,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # --- OpenRouter overflow (internal, after the CLIs and Vertex, before grok-web) --
@@ -416,7 +467,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: or-medium
@@ -428,7 +479,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: or-low
@@ -440,7 +491,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # OpenRouter steps of super-high: Claude Fable, then Gemini.
@@ -453,7 +504,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     - name: or-super-high-gemini
@@ -465,7 +516,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # Second target of the public "grok" virtual model, behind grok-web-expert.
@@ -478,7 +529,7 @@ llm:
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
-          duration: 600s
+          duration: 900s
           consecutiveFailures: 1
 
     # --- OpenRouter model requestable directly -----------------------------
@@ -583,3 +634,104 @@ llm:
               priority: 0
             - model: or-grok
               priority: 1
+
+    # Tool-capable tiers for clients with Anthropic OAuth / API-key passthrough
+    # (Claude Code). Burns flat-rate Claude subscription first, then Vertex,
+    # then OpenRouter, without ever touching the text-only CLI bridge.
+    - name: oauth-tools-super-high
+      routing:
+        failover:
+          targets:
+            - model: anthropic-oauth-fable
+              priority: 0
+            - model: vertex-opus
+              priority: 1
+            - model: or-super-high-fable
+              priority: 2
+            - model: or-super-high-gemini
+              priority: 3
+
+    - name: oauth-tools-high
+      routing:
+        failover:
+          targets:
+            - model: anthropic-oauth-opus
+              priority: 0
+            - model: vertex-opus
+              priority: 1
+            - model: or-high
+              priority: 2
+
+    - name: oauth-tools-medium
+      routing:
+        failover:
+          targets:
+            - model: anthropic-oauth-sonnet
+              priority: 0
+            - model: vertex-sonnet
+              priority: 1
+            - model: or-medium
+              priority: 2
+
+    - name: oauth-tools-low
+      routing:
+        failover:
+          targets:
+            - model: anthropic-oauth-haiku
+              priority: 0
+            - model: vertex-haiku
+              priority: 1
+            - model: vertex-gemini-flash
+              priority: 2
+            - model: or-low
+              priority: 3
+
+    # Tool-capable tiers for clients without Anthropic credentials (e.g. curl,
+    # OpenCode, custom agents): Vertex AI first, OpenRouter second.
+    - name: tools-super-high
+      routing:
+        failover:
+          targets:
+            - model: vertex-opus
+              priority: 0
+            - model: or-super-high-fable
+              priority: 1
+            - model: or-super-high-gemini
+              priority: 2
+            - model: claude-primary-fable
+              priority: 3
+
+    - name: tools-high
+      routing:
+        failover:
+          targets:
+            - model: vertex-opus
+              priority: 0
+            - model: or-high
+              priority: 1
+            - model: claude-primary-opus
+              priority: 2
+
+    - name: tools-medium
+      routing:
+        failover:
+          targets:
+            - model: vertex-sonnet
+              priority: 0
+            - model: or-medium
+              priority: 1
+            - model: claude-primary-sonnet
+              priority: 2
+
+    - name: tools-low
+      routing:
+        failover:
+          targets:
+            - model: vertex-haiku
+              priority: 0
+            - model: vertex-gemini-flash
+              priority: 1
+            - model: or-low
+              priority: 2
+            - model: gemini-hydrogen
+              priority: 3

@@ -16,6 +16,7 @@ import { buildPrompt } from './prompt.js';
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const OWNER = 'cli-openai-bridge';
+const HEAVY_PROVIDERS = new Set(['claude', 'codex']);
 
 function intEnv(value, fallback) {
   const parsed = Number.parseInt(value ?? '', 10);
@@ -72,7 +73,27 @@ function sendJson(res, status, body) {
  *   poll   Claude usage poller, see pollUsage in profiles.js (inject a fake in tests)
  */
 export function createApp({ env = process.env, run, log = console.log, now = Date.now, poll } = {}) {
+  // Per-request deadlines. The browser CLIs (gemini-web, grok-web) keep a fixed 120 s
+  // timeout, above their own 100 s reply timeout. claude and codex use an activity-resetting
+  // idle timeout (BRIDGE_IDLE_TIMEOUT_MS, default 180 s: reset on every stdout/stderr chunk)
+  // paired with a hard cap (BRIDGE_MAX_TIMEOUT_MS / BRIDGE_HEAVY_TIMEOUT_MS, default 840 s,
+  // safely below agentgateway's 900 s requestTimeout). Setting BRIDGE_TIMEOUT_MS overrides
+  // the hard cap for every provider (and disables the separate idle timeout unless
+  // BRIDGE_IDLE_TIMEOUT_MS is also set).
   const timeoutMs = intEnv(env.BRIDGE_TIMEOUT_MS, 120_000);
+  const heavyMaxTimeoutMs = intEnv(
+    env.BRIDGE_TIMEOUT_MS,
+    intEnv(env.BRIDGE_MAX_TIMEOUT_MS, intEnv(env.BRIDGE_HEAVY_TIMEOUT_MS, 840_000)),
+  );
+  const hasPositiveInt = (raw) => {
+    const n = Number.parseInt(raw ?? '', 10);
+    return Number.isFinite(n) && n > 0;
+  };
+  const heavyIdleTimeoutMs = hasPositiveInt(env.BRIDGE_IDLE_TIMEOUT_MS)
+    ? intEnv(env.BRIDGE_IDLE_TIMEOUT_MS, 180_000)
+    : (hasPositiveInt(env.BRIDGE_TIMEOUT_MS) ? null : 180_000);
+  const timeoutFor = (model) => (HEAVY_PROVIDERS.has(MODELS[model].provider) ? heavyMaxTimeoutMs : timeoutMs);
+  const idleTimeoutFor = (model) => (HEAVY_PROVIDERS.has(MODELS[model].provider) ? heavyIdleTimeoutMs : null);
   const caps = new Caps(env.BRIDGE_CAPS, {
     now,
     stateFile: env.BRIDGE_CAPS_STATE || path.join(env.HOME || homedir(), '.cli-openai-bridge', 'caps.json'),
@@ -146,7 +167,7 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
     if (!caps.available(model)) throw capExceeded(model);
     const limiter = limiters[MODELS[model].provider] ?? limiters.shared;
     // The deadline started when the request arrived, so time spent in the queue counts.
-    const deadline = ctx.arrived + timeoutMs;
+    const deadline = ctx.arrived + timeoutFor(model);
     let result;
     try {
       result = await limiter.run(() => {
@@ -159,7 +180,9 @@ export function createApp({ env = process.env, run, log = console.log, now = Dat
         // The gate again, against the profile's current definition, which the run then uses.
         const cliOptions = profile ? cliOptionsFor(profiles.check(profile)) : {};
         if (!caps.tryAcquire(model)) throw capExceeded(model);
-        return complete({ model, prompt, env, timeoutMs: remaining, signal: abort.signal, run, ...cliOptions });
+        const idle = idleTimeoutFor(model);
+        const idleTimeoutMs = idle && idle < remaining ? idle : null;
+        return complete({ model, prompt, env, timeoutMs: remaining, idleTimeoutMs, signal: abort.signal, run, ...cliOptions });
       }, abort.signal);
     } catch (error) {
       if (error instanceof QueueFullError) {

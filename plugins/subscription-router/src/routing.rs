@@ -35,18 +35,36 @@ pub(crate) struct PromptStats {
     pub has_tools: bool,
 }
 
-/// Measures `messages` (chat completions) and `input`/`instructions` (responses).
+/// True when a request body supplies at least one tool and does not disable
+/// tool use via `tool_choice: "none"` / `{"type": "none"}`.
+pub(crate) fn has_tools(body: &Value) -> bool {
+    let tools_present = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    if !tools_present {
+        return false;
+    }
+    match body.get("tool_choice") {
+        Some(Value::String(choice)) => !choice.trim().eq_ignore_ascii_case("none"),
+        Some(Value::Object(map)) => !map
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("none")),
+        _ => true,
+    }
+}
+
+/// Measures `messages`/`system` (chat completions, Anthropic messages) and
+/// `input`/`instructions` (responses).
 pub(crate) fn prompt_stats(body: &Value) -> PromptStats {
     let mut stats = PromptStats::default();
-    for key in ["messages", "input", "instructions"] {
+    for key in ["messages", "input", "instructions", "system"] {
         if let Some(value) = body.get(key) {
             collect_text(value, 0, &mut stats);
         }
     }
-    stats.has_tools = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty());
+    stats.has_tools = has_tools(body);
     stats
 }
 

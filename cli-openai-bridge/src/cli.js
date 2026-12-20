@@ -70,7 +70,7 @@ export async function terminateActive(graceMs = KILL_GRACE_MS) {
  * { code, signal, stdout, stderr, timedOut, aborted, overflow, spawnError }, even
  * when a descendant keeps the output pipes open after the CLI has exited.
  */
-export function runCli({ bin, args, input, cwd, env, timeoutMs, signal, onStdout, maxOutputBytes = MAX_OUTPUT_BYTES }) {
+export function runCli({ bin, args, input, cwd, env, timeoutMs, idleTimeoutMs = null, signal, onStdout, maxOutputBytes = MAX_OUTPUT_BYTES }) {
   return new Promise((resolve) => {
     const base = { code: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false, overflow: false };
     let child;
@@ -114,6 +114,16 @@ export function runCli({ bin, args, input, cwd, env, timeoutMs, signal, onStdout
       timedOut = true;
       kill();
     }, timeoutMs);
+    let idleTimer = null;
+    const resetIdle = () => {
+      if (!(idleTimeoutMs > 0) || idleTimeoutMs >= timeoutMs || killing || exit || settled) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        kill();
+      }, idleTimeoutMs);
+    };
+    resetIdle();
     const onAbort = () => {
       aborted = true;
       kill();
@@ -123,6 +133,7 @@ export function runCli({ bin, args, input, cwd, env, timeoutMs, signal, onStdout
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       clearTimeout(killTimer);
       clearTimeout(drainTimer);
       signal?.removeEventListener('abort', onAbort);
@@ -156,10 +167,12 @@ export function runCli({ bin, args, input, cwd, env, timeoutMs, signal, onStdout
       return total + chunk.length;
     };
     child.stdout.on('data', (chunk) => {
+      resetIdle();
       outBytes = collect(out, chunk, outBytes);
       onStdout?.(chunk);
     });
     child.stderr.on('data', (chunk) => {
+      resetIdle();
       errBytes = collect(err, chunk, errBytes);
     });
     child.stdout.on('error', () => {});
@@ -353,19 +366,17 @@ const PROVIDERS = {
     // --tools "", --no-session-persistence and --strict-mcp-config are all confirmed in
     // `claude --help`. --strict-mcp-config without --mcp-config means that no MCP server
     // from the user's or a project's settings is loaded.
-    // With `stream` (profiles with a usage gate) the output is NDJSON (stream-json needs
-    // --verbose with -p), which also carries the rate_limit_event lines.
-    args: (cliModel, _outFile, { stream = false } = {}) => [
+    // Every Claude run uses stream-json with partial messages so tokens arrive on stdout
+    // continuously (resetting the activity idle timer) and rate_limit_event lines are
+    // always visible for gated profiles.
+    args: (cliModel) => [
       '-p', '--model', cliModel,
-      ...(stream ? ['--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json']),
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--tools', '', '--no-session-persistence', '--strict-mcp-config',
     ],
-    async parse(result, _outFile, _cliModel, { stream = false } = {}) {
-      let json;
-      if (stream) {
-        // rate_limit_event lines were already passed to onRateLimit by complete().
-        json = parseNdjson(result.stdout).findLast((event) => event.type === 'result');
-      } else {
+    async parse(result) {
+      let json = parseNdjson(result.stdout).findLast((event) => event.type === 'result');
+      if (!json) {
         json = parseJson(result.stdout);
         if (Array.isArray(json)) json = json.findLast((item) => item && item.type === 'result');
       }
@@ -414,7 +425,7 @@ export function reportRateLimits(stdout, onRateLimit) {
  * `childEnv` replaces the inherited environment of the CLI (claude profiles);
  * `claude` holds per-run claude options: { stream, onRateLimit }.
  */
-export async function complete({ model, prompt, env, timeoutMs, signal, run = runCli, childEnv, claude }) {
+export async function complete({ model, prompt, env, timeoutMs, idleTimeoutMs = null, signal, run = runCli, childEnv, claude }) {
   const { provider, cliModel } = MODELS[model];
   const spec = PROVIDERS[provider];
   const bin = env[spec.binEnv] || spec.defaultBin;
@@ -427,7 +438,9 @@ export async function complete({ model, prompt, env, timeoutMs, signal, run = ru
     await mkdir(cwd);
     const outFile = path.join(scratch, 'last-message.txt');
     const result = await run({
-      bin, args: spec.args(cliModel, outFile, options), input: prompt, cwd, timeoutMs, signal, provider,
+      bin, args: spec.args(cliModel, outFile, options), input: prompt, cwd, timeoutMs,
+      ...(idleTimeoutMs ? { idleTimeoutMs } : {}),
+      signal, provider,
       ...(childEnv ? { env: childEnv } : {}),
     });
     // Rate limit events count whatever happened to the run: a gated run that reported

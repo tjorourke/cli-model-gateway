@@ -125,7 +125,9 @@ Requests of a gated profile run with `--output-format stream-json --verbose` ins
 | `BRIDGE_PORT` | `18780` | Listening port. `0` binds an ephemeral port; the start-up line logs the port actually bound. Anything that is not a port stops the bridge at start-up |
 | `BRIDGE_HOST` | `127.0.0.1` | Listening host. Non-loopback hosts are refused unless `BRIDGE_ALLOW_NONLOOPBACK=1` |
 | `BRIDGE_ALLOW_NONLOOPBACK` | unset | Set to `1` to allow a non-loopback `BRIDGE_HOST` |
-| `BRIDGE_TIMEOUT_MS` | `120000` | Per-request deadline, counted from the arrival of the request and so including queue time. The CLI's process group is killed and 503 is returned. Keep it below agentgateway's `backendRequestTimeout` (150s) |
+| `BRIDGE_TIMEOUT_MS` | `120000` | Fixed per-request deadline for browser CLIs (`gemini-web`, `grok-web`), counted from arrival including queue time. When explicitly set, overrides the hard cap for every provider. Keep below agentgateway's `backendRequestTimeout` (870s) |
+| `BRIDGE_IDLE_TIMEOUT_MS` | `180000` | Activity-resetting idle timeout for `claude` and `codex` requests: every stdout/stderr chunk resets the timer, so long reasoning runs finish while a silent hang still fails over with 503 |
+| `BRIDGE_MAX_TIMEOUT_MS` | `840000` | Hard maximum cap for `claude` and `codex` requests (alias: `BRIDGE_HEAVY_TIMEOUT_MS`), safely below agentgateway's `backendRequestTimeout` (870s) and `requestTimeout` (900s) |
 | `BRIDGE_MAX_CONCURRENT` | `4` | Maximum concurrent `claude` and `codex` runs |
 | `BRIDGE_MAX_QUEUE` | `32` | Maximum waiting requests per queue (one for `gemini-web`, one for `grok-web`, one shared by `claude` and `codex`). `0` means no waiting: a request that cannot start at once gets 503 `bridge_busy` |
 | `BRIDGE_CAPS` | unset (off) | Local caps, for example `gemini-carbon=10/5h,gemini-neon=30/5h,gemini-hydrogen=100/5h`. Units: `s`, `m`, `h`, `d` |
@@ -165,12 +167,13 @@ CLI output is used only to classify a failure. It is never echoed in a response 
 
 ## agentgateway config and tier aliases
 
-`../agentgateway/agentgateway.yaml` is a config for standalone [Solo Enterprise for agentgateway](https://docs.solo.io/agentgateway/standalone/latest/) v2026.12.2 that sits in front of the bridge. It defines two loopback gateways:
+`../agentgateway/agentgateway.yaml` is a config for standalone [Solo Enterprise for agentgateway](https://docs.solo.io/agentgateway/standalone/latest/) v2026.12.2 that sits in front of the bridge. It defines three loopback gateways:
 
 | Gateway | Address | Purpose |
 | --- | --- | --- |
-| `cli` | `127.0.0.1:18790` | LLM proxy, serves the usual OpenAI paths such as `POST /v1/chat/completions` |
+| `cli` | `127.0.0.1:18790` | LLM proxy, serves the usual OpenAI paths such as `POST /v1/chat/completions`, and the Anthropic Messages API (`POST /v1/messages`) |
 | `ui` | `127.0.0.1:18791` | Dedicated gateway for the enterprise UI |
+| `mcp` | `127.0.0.1:18792` | Optional native MCP hub (`/mcp` and `/sse`), added only when MCP targets are configured |
 
 The UI's Analytics and Logs pages are backed by a SQLite database at `~/.config/agentgateway/data.db` (`config.database.url`). The licence key is read from `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` in the environment and is never stored in the config file.
 
@@ -184,7 +187,7 @@ Clients ask for a tier instead of a bridge model:
 | `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-haiku-4-5` (`vertex-haiku`, optional), Vertex `google/gemini-2.5-flash` (`vertex-gemini-flash`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
 | `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
 
-Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 600 seconds (`consecutiveFailures: 1`; the same as the request timeout, so a failed target is not tried again within one request), and the retry policy (15 retries after the first attempt, on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all eight targets of the longest tier (`low`) even if each target takes two attempts before it is evicted. The backend timeout is 150 seconds per attempt, above the bridge's 120 second `BRIDGE_TIMEOUT_MS`, and the request timeout is 600 seconds across all retries. The Vertex AI targets are optional: `run-agentgateway.sh` leaves them out unless `VERTEX_CLAUDE_PROJECT` or `VERTEX_GEMINI_PROJECT` is set (see the README in the repository root). The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
+Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 900 seconds (`consecutiveFailures: 1`; the same as the request timeout, so a failed target is not tried again within one request), and the retry policy (15 retries after the first attempt, on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all eight targets of the longest tier (`low`) with a 1 second `retry.backoff` so the eviction is in place before the retry picks a target. The backend timeout is 870 seconds per attempt, above the bridge's 840 second hard cap for `claude` and `codex` (which are otherwise stopped after 180 seconds without output) and its 120 second deadline for `gemini-web` and `grok-web`, and the request timeout is 900 seconds across all retries. The Vertex AI targets are optional: `run-agentgateway.sh` leaves them out unless `VERTEX_CLAUDE_PROJECT` or `VERTEX_GEMINI_PROJECT` is set (see the README in the repository root). The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
 
 `grok` asks for Grok explicitly: `grok-web-expert` first, then OpenRouter `x-ai/grok-4.7` (the internal model `or-grok`). One more model can be requested directly and goes straight to OpenRouter: `image` (`google/gemini-nano-banana-3`). The bridge models themselves are internal, so they are reachable only through the aliases. `super-high` is the flagship tier for planning, hard debugging and review: it starts with Claude Fable on both Claude accounts and not with Gemini, while `high` stays on Opus so that everyday requests do not use the Claude Fable allowance. `claude-primary-*` and `claude-secondary-*` send `claude-opus`, `claude-sonnet` or `claude-fable-5-2` to the bridge's `/claude/primary/v1` and `/claude/secondary/v1` profile paths; the older `claude-opus`, `claude-sonnet` and `claude-fable` entries (path `/claude/v1`, the first profile) are still defined but no tier uses them.
 

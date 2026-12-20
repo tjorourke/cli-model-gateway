@@ -70,6 +70,7 @@ function renderVertex(text, { claude, gemini, region } = {}) {
 const rendered = (source, home, vertex) =>
   renderVertex(readFileSync(source, 'utf8')
     .replace(/^    # BEGIN subscription-router\n[^]*?^    # END subscription-router\n/m, '')
+    .replace(/\n# BEGIN mcp\n[^]*?^# END mcp\n/m, '')
     .replaceAll('__BRIDGE_HOST__', '127.0.0.1').replaceAll('__BIND_ADDRESS__', '127.0.0.1')
     .replaceAll('__HOME__', () => home).replaceAll('__REPO_DIR__', () => REPO), vertex);
 
@@ -284,7 +285,7 @@ describe('run-agentgateway.sh and Vertex AI', () => {
         `    - name: ${name}\n      visibility: internal\n      provider: vertex\n      params:\n        model: ${model}\n` +
         `        vertexProject: ${project}\n        vertexRegion: global\n      auth:\n        gcp:\n          type: accessToken\n` +
         '      health:\n        unhealthyExpression: "response.code == 429 || response.code >= 500"\n' +
-        '        eviction:\n          duration: 600s\n          consecutiveFailures: 1\n',
+        '        eviction:\n          duration: 900s\n          consecutiveFailures: 1\n',
       ), name);
     }
     assert.deepEqual(targetsIn(result.text, 'high'), [...SUBSCRIPTIONS.high, 'vertex-opus', 'or-high', 'grok-web-expert']);
@@ -400,7 +401,7 @@ describe('run-agentgateway.sh and Vertex AI', () => {
           `    - name: claude-${profile}-fable\n      visibility: internal\n      provider:\n        custom:\n          formats:\n            - type: completions\n` +
           `      params:\n        model: claude-fable-5-2\n        baseUrl: http://127.0.0.1:18780/claude/${profile}/v1\n` +
           '      health:\n        unhealthyExpression: "response.code == 429 || response.code >= 500"\n' +
-          '        eviction:\n          duration: 600s\n          consecutiveFailures: 1\n',
+          '        eviction:\n          duration: 900s\n          consecutiveFailures: 1\n',
         ), profile);
       }
       const attempts = Number(/retry:\n\s+attempts: (\d+)/.exec(result.text)[1]);
@@ -551,7 +552,7 @@ describe('agentgateway configs', () => {
     }
     for (const name of LOCAL_MODELS) assert.match(text, new RegExp(`- name: ${name}$`, 'm'), name);
     for (const tier of ['super-high', 'high', 'medium', 'low', 'grok']) assert.match(text, new RegExp(`- name: ${tier}$`, 'm'), tier);
-    assert.equal(text.match(/- model: /g).length, 25, 'five local targets per tier, four for super-high, five Vertex targets, one for grok');
+    assert.equal(text.match(/- model: /g).length, 43, '25 base targets plus 18 tool/oauth-tool targets across Vertex and Anthropic OAuth');
     // grok-web stays: last in every tier, and the only target of the grok alias.
     assert.deepEqual(targets(NO_OPENROUTER, 'high'), ['gemini-carbon', 'claude-primary-opus', 'claude-secondary-opus', 'codex-astra', 'vertex-opus', 'grok-web-expert']);
     assert.deepEqual(targets(NO_OPENROUTER, 'medium'), ['gemini-neon', 'claude-primary-sonnet', 'claude-secondary-sonnet', 'codex-astra', 'vertex-sonnet', 'grok-web-expert']);
@@ -563,7 +564,7 @@ describe('agentgateway configs', () => {
     assert.deepEqual(priorities(NO_OPENROUTER, 'low'), [0, 1, 2, 3, 4, 5, 7]);
     // The full config still has them.
     assert.match(code(FULL), /provider: openrouter/);
-    assert.equal(code(FULL).match(/- model: /g).length, 31);
+    assert.equal(code(FULL).match(/- model: /g).length, 59);
   });
 
   test('full config: grok-web is the last target of every tier, and grok is a virtual model', () => {
@@ -592,7 +593,7 @@ describe('agentgateway configs', () => {
       assert.ok(text.includes(
         `    - name: ${name}\n      visibility: internal\n      provider: openrouter\n      params:\n        model: ${model}\n` +
         '        apiKey: "$OPENROUTER_API_KEY"\n      health:\n        unhealthyExpression: "response.code == 429 || response.code >= 500"\n' +
-        '        eviction:\n          duration: 600s\n          consecutiveFailures: 1\n',
+        '        eviction:\n          duration: 900s\n          consecutiveFailures: 1\n',
       ), name);
     }
     for (const name of ['grok-web-expert', 'grok-web-fast']) {
@@ -613,13 +614,13 @@ describe('agentgateway configs', () => {
     assert.match(text, /codes: \[429, 500, 502, 503, 504\]/);
   });
 
-  test('every eviction lasts as long as requestTimeout (600s)', () => {
+  test('every eviction lasts as long as requestTimeout (900s)', () => {
     for (const file of [FULL, NO_OPENROUTER]) {
       const text = code(file);
-      assert.match(text, /requestTimeout: 600s/);
+      assert.match(text, /requestTimeout: 900s/);
       const durations = text.match(/duration: \S+/g);
       assert.ok(durations.length >= 7);
-      for (const duration of durations) assert.equal(duration, 'duration: 600s');
+      for (const duration of durations) assert.equal(duration, 'duration: 900s');
     }
   });
 
@@ -709,7 +710,7 @@ test('container rendering enables the early LLM plugin and uses only mounted pat
   assert.ok(text.includes(`plugin: '${library}'\n        order: early`));
   assert.match(text, /quotaStatusUrl: http:\/\/host\.docker\.internal:18780\/claude\/profiles\/status/);
   assert.match(text, /alertWebhookUrlEnv: SUBSCRIPTION_ROUTER_ALERT_WEBHOOK/);
-  assert.equal(text.match(/bindAddress: 0\.0\.0\.0/g)?.length, 2);
+  assert.equal(text.match(/bindAddress: 0\.0\.0\.0/g)?.length, 3);
   assert.match(text, /adminAddr: "0\.0\.0\.0:15000"/);
   assert.match(text, /statsAddr: "0\.0\.0\.0:15020"/);
   assert.equal(text.match(/baseUrl: http:\/\/host\.docker\.internal:18780/g)?.length, 15);
@@ -724,7 +725,20 @@ test('native rendering stays on loopback and skips unsigned libraries on Darwin'
   const result = run(undefined, { env: { AGW_PLUGIN_SO: '/plugins/test.so', BIND_ADDRESS: '0.0.0.0' } });
   assert.equal(result.status, 0, result.stderr);
   const text = readFileSync(result.runtime, 'utf8');
-  assert.equal(text.match(/bindAddress: 127\.0\.0\.1/g)?.length, 2);
+  assert.equal(text.match(/bindAddress: 127\.0\.0\.1/g)?.length, 3);
   assert.equal(text.includes('    plugins:'), process.platform !== 'darwin');
   assert.doesNotMatch(text, /__[A-Z_]+__/);
+});
+
+
+test('mcp hub block is rendered when MCP_TARGET_URL is set and omitted otherwise', () => {
+  const noMcp = run(undefined, { env: { MCP_TARGET_URL: '' } });
+  assert.equal(noMcp.status, 0, noMcp.stderr);
+  assert.doesNotMatch(readFileSync(noMcp.runtime, 'utf8'), /^mcp:$/m);
+
+  const withMcp = run(undefined, { env: { MCP_TARGET_URL: 'https://mcp.example.com/mcp', MCP_TARGET_NAME: 'example' } });
+  assert.equal(withMcp.status, 0, withMcp.stderr);
+  const text = readFileSync(withMcp.runtime, 'utf8');
+  assert.ok(text.includes('mcp:\n  gateways:\n    - mcp'));
+  assert.ok(text.includes('- name: "example"\n      mcp:\n        host: "https://mcp.example.com/mcp"'));
 });

@@ -46,7 +46,7 @@ use alerts::AlertManager;
 use body::{Buffered, ModelProbe, ReplayBody, probe_model, read_up_to, splice_model};
 use config::{Config, Settings, Tier};
 use quota::{GateDecision, QuotaGate};
-use routing::{prompt_stats, select_tier};
+use routing::{has_tools, prompt_stats, select_tier};
 use transport::{HostTransport, Origin, Transport};
 
 /// Plugin instance name assumed for metadata lookups (`<name>.gated`).
@@ -55,6 +55,9 @@ const AUTO_MODEL: &str = "auto";
 
 const TASK_KIND_HEADER: HeaderName = HeaderName::from_static("x-task-kind");
 const CALLER_HEADER: HeaderName = HeaderName::from_static("x-caller");
+const AUTHORIZATION_HEADER: HeaderName = HeaderName::from_static("authorization");
+const X_API_KEY_HEADER: HeaderName = HeaderName::from_static("x-api-key");
+const ANTHROPIC_KEY_PREFIX: &str = "sk-ant-";
 /// Set on the upstream request and on the response of an auto-routed request.
 const TIER_HEADER: HeaderName = HeaderName::from_static("x-subscription-router-tier");
 /// Marks a 503 that this plugin produced.
@@ -160,6 +163,29 @@ fn header_text(request: &RequestContext, name: &HeaderName) -> Option<String> {
         .and_then(|value| value.to_str().ok().map(str::to_owned))
 }
 
+/// True when the client supplied an Anthropic OAuth token or API key (`sk-ant-...`).
+fn has_anthropic_auth(request: &RequestContext) -> bool {
+    if let Some(key) = header_text(request, &X_API_KEY_HEADER)
+        && key.trim().starts_with(ANTHROPIC_KEY_PREFIX)
+    {
+        return true;
+    }
+    if let Some(auth) = header_text(request, &AUTHORIZATION_HEADER) {
+        let trimmed = auth.trim();
+        let bearer = trimmed
+            .get(..7)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+            .and_then(|_| trimmed.get(7..))
+            .map(str::trim);
+        if let Some(token) = bearer
+            && token.starts_with(ANTHROPIC_KEY_PREFIX)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn declared_length(request: &RequestContext) -> Option<u64> {
     header_text(request, &CONTENT_LENGTH)?.trim().parse().ok()
 }
@@ -210,51 +236,121 @@ impl HttpPlugin for SubscriptionRouter {
         let mut rewritten: Option<Vec<u8>> = None;
         let mut tier: Option<Tier> = None;
         let mut model: Option<String> = None;
+        let mut used_tool_tier = false;
         match probe_model(&data) {
-            ModelProbe::Model { value, span } if value.trim().eq_ignore_ascii_case(AUTO_MODEL) => {
-                let task_kind = header_text(&request, &TASK_KIND_HEADER);
-                let caller = header_text(&request, &CALLER_HEADER);
-                let (selected, source) = select_tier(
-                    &self.settings,
-                    task_kind.as_deref(),
-                    caller.as_deref(),
-                    || {
-                        serde_json::from_slice::<Value>(&data)
-                            .map(|json| prompt_stats(&json))
-                            .unwrap_or_default()
-                    },
-                );
-                let target = self.settings.tier_models.get(selected);
-                if let Some(body) = splice_model(&data, span, target) {
-                    rewritten = Some(body);
-                    tier = Some(selected);
-                    model = Some(target.to_owned());
-                    state.tier = Some(selected);
-                    note(&request, "tier", selected.as_str());
-                    note(&request, "tierSource", source.as_str());
-                    log!(
-                        LogLevel::Debug,
-                        "subscription-router: auto -> {target} (tier {}, by {})",
-                        selected.as_str(),
-                        source.as_str()
-                    );
+            ModelProbe::Model { value, span } => {
+                fn parse_body<'a>(
+                    cache: &'a mut Option<Option<Value>>,
+                    data: &[u8],
+                ) -> Option<&'a Value> {
+                    cache
+                        .get_or_insert_with(|| serde_json::from_slice::<Value>(data).ok())
+                        .as_ref()
                 }
-            }
-            ModelProbe::Model { value, .. } => {
-                tier = self.settings.tier_models.tier_for_model(&value);
-                model = Some(value);
+                let mut parsed_body: Option<Option<Value>> = None;
+                let req_has_tools = |cache: &mut Option<Option<Value>>| -> bool {
+                    self.settings.has_tool_tier_routing()
+                        && parse_body(cache, &data).is_some_and(has_tools)
+                };
+
+                if value.trim().eq_ignore_ascii_case(AUTO_MODEL) {
+                    let task_kind = header_text(&request, &TASK_KIND_HEADER);
+                    let caller = header_text(&request, &CALLER_HEADER);
+                    let (selected, source) = select_tier(
+                        &self.settings,
+                        task_kind.as_deref(),
+                        caller.as_deref(),
+                        || {
+                            parse_body(&mut parsed_body, &data)
+                                .map(prompt_stats)
+                                .unwrap_or_default()
+                        },
+                    );
+                    let tools = req_has_tools(&mut parsed_body);
+                    let auth = tools && has_anthropic_auth(&request);
+                    let (target, tool_routed) = self.settings.target_for_tier(selected, tools, auth);
+                    if let Some(body) = splice_model(&data, span, target) {
+                        rewritten = Some(body);
+                        tier = Some(selected);
+                        used_tool_tier = tool_routed;
+                        model = Some(target.to_owned());
+                        state.tier = Some(selected);
+                        note(&request, "tier", selected.as_str());
+                        note(&request, "tierSource", source.as_str());
+                        if tool_routed {
+                            note(&request, "toolRouted", &true);
+                        }
+                        log!(
+                            LogLevel::Debug,
+                            "subscription-router: auto -> {target} (tier {}, by {}, tools={tool_routed})",
+                            selected.as_str(),
+                            source.as_str()
+                        );
+                    }
+                } else if let Some(alias_tier) = self.settings.resolve_model_alias(&value) {
+                    let tools = req_has_tools(&mut parsed_body);
+                    let auth = tools && has_anthropic_auth(&request);
+                    let (target, tool_routed) =
+                        self.settings.target_for_tier(alias_tier, tools, auth);
+                    if let Some(body) = splice_model(&data, span, target) {
+                        rewritten = Some(body);
+                        tier = Some(alias_tier);
+                        used_tool_tier = tool_routed;
+                        model = Some(target.to_owned());
+                        state.tier = Some(alias_tier);
+                        note(&request, "tier", alias_tier.as_str());
+                        note(&request, "tierSource", "alias");
+                        if tool_routed {
+                            note(&request, "toolRouted", &true);
+                        }
+                        log!(
+                            LogLevel::Debug,
+                            "subscription-router: alias {value} -> {target} (tier {}, tools={tool_routed})",
+                            alias_tier.as_str()
+                        );
+                    }
+                } else if let Some(explicit_tier) = self.settings.tier_models.tier_for_model(&value) {
+                    let tools = req_has_tools(&mut parsed_body);
+                    let auth = tools && has_anthropic_auth(&request);
+                    let (target, tool_routed) =
+                        self.settings.target_for_tier(explicit_tier, tools, auth);
+                    if target != value
+                        && let Some(body) = splice_model(&data, span, target)
+                    {
+                        rewritten = Some(body);
+                        tier = Some(explicit_tier);
+                        used_tool_tier = tool_routed;
+                        model = Some(target.to_owned());
+                        state.tier = Some(explicit_tier);
+                        note(&request, "tier", explicit_tier.as_str());
+                        note(&request, "tierSource", "tier-tools");
+                        if tool_routed {
+                            note(&request, "toolRouted", &true);
+                        }
+                        log!(
+                            LogLevel::Debug,
+                            "subscription-router: tier {value} -> {target} (tools={tool_routed})"
+                        );
+                    } else {
+                        tier = Some(explicit_tier);
+                        model = Some(value);
+                    }
+                } else {
+                    model = Some(value);
+                }
             }
             ModelProbe::NoModel | ModelProbe::NotJson => {}
         }
 
         if let Some(model) = model.as_deref() {
             note(&request, "model", model);
+            let quota_tier = if used_tool_tier { None } else { tier };
             if !self.quota.is_noop()
                 && let Some(decision) = self
                     .quota
                     .check(
                         model,
-                        tier,
+                        quota_tier,
                         self.transport.as_ref(),
                         Origin::Request(&request),
                     )
