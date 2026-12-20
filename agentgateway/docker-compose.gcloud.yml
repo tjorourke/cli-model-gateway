@@ -1,0 +1,6 @@
+services:
+  agentgateway:
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /run/gcloud/application_default_credentials.json
+    volumes:
+      - ${HOME}/.config/gcloud:/run/gcloud:ro
