@@ -11,7 +11,6 @@ services:
     command: ["-f", "/gateway/.config/agentgateway/run/container.yaml"]
     volumes:
       - ${HOME}/.config/agentgateway:/gateway/.config/agentgateway
-      - ${HOME}/.config/agentgateway/plugins:/plugins:ro
       - ./costs-local-zero.json:/repo/agentgateway/costs-local-zero.json:ro
     ports:
       - "127.0.0.1:18790:18790"

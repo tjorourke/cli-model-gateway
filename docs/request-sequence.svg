@@ -1,17 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1250" viewBox="0 0 1200 1250" role="img" aria-labelledby="title desc" font-family="Arial, sans-serif" text-anchor="middle" fill="#132d46">
-<title id="title">An automatic request with failover</title>
-<desc id="desc">The Rust plugin selects high and checks quota. Gemini and both Claude targets fail. Codex succeeds. A separate note shows the auth-expiry alert and recovery path.</desc>
+<title id="title">A failover tier request</title>
+<desc id="desc">The client asks for high. Gemini and both Claude targets fail, and Codex succeeds. A note at the bottom explains failover on a 429.</desc>
 <defs>
 <marker id="tip0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#21529b"/></marker>
 <marker id="tip1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#006c62"/></marker>
 <marker id="tip2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#a03c21"/></marker>
 </defs>
 <rect width="100%" height="100%" fill="#f7f9fc"/>
-<text x="600" y="54" font-size="34" fill="#132d46" font-weight="bold">How an auto request reaches Codex</text>
+<text x="600" y="54" font-size="34" fill="#132d46" font-weight="bold">How a high request reaches Codex</text>
 <rect x="282" y="86" width="565" height="107" rx="14" fill="#21529b" stroke="none" stroke-width="2"/>
 <text x="564" y="117" font-size="20" fill="#e4efff">OrbStack Linux container</text>
 <text x="564" y="150" font-size="25" fill="white" font-weight="bold">Solo Enterprise for agentgateway</text>
-<text x="564" y="178" font-size="20" fill="white">subscription-router   ·   Native Rust plugin</text>
+<text x="564" y="178" font-size="20" fill="white">Stock build, no custom plugins</text>
 <rect x="32" y="86" width="224" height="107" rx="14" fill="#132d46" stroke="none" stroke-width="2"/>
 <text x="144" y="136" font-size="24" fill="white" font-weight="bold">Client</text>
 <text x="144" y="168" font-size="20" fill="#dceaff">OpenAI API</text>
@@ -22,17 +22,17 @@
 <path d="M1020 193 V1078" stroke="#afc1d5" stroke-width="2" stroke-dasharray="6 6"/>
 <path d="M564 193 V1078" stroke="#afc1d5" stroke-width="2" stroke-dasharray="6 6"/>
 <text x="354" y="231" font-size="21" fill="#132d46" font-weight="bold">POST /v1/chat/completions</text>
-<text x="354" y="260" font-size="20" fill="#415971">model = auto   ·   X-Task-Kind: code</text>
+<text x="354" y="260" font-size="20" fill="#415971">model = high</text>
 <path d="M144 275 H564" fill="none" stroke="#21529b" stroke-width="3" marker-end="url(#tip0)"/>
 <rect x="319" y="298" width="490" height="55" rx="14" fill="#dce9ff" stroke="none" stroke-width="2"/>
-<text x="564" y="333" font-size="22" fill="#21529b" font-weight="bold">Select high and check manual caps</text>
-<text x="792" y="391" font-size="21" fill="#21529b" font-weight="bold">GET /claude/profiles/status on cache miss</text>
+<text x="564" y="333" font-size="22" fill="#21529b" font-weight="bold">Look up the high failover targets</text>
+<text x="792" y="391" font-size="21" fill="#21529b" font-weight="bold">Targets in priority order</text>
 <path d="M564 404 H1020" fill="none" stroke="#21529b" stroke-width="3" marker-end="url(#tip0)"/>
-<text x="792" y="445" font-size="21" fill="#006c62" font-weight="bold">Primary open   ·   Secondary capped</text>
+<text x="792" y="445" font-size="21" fill="#006c62" font-weight="bold">Gemini, Claude primary, Claude secondary, Codex</text>
 <path d="M1020 458 H564" fill="none" stroke="#006c62" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#tip1)"/>
 <rect x="190" y="481" width="748" height="76" rx="14" fill="#ffede4" stroke="none" stroke-width="2"/>
-<text x="564" y="512" font-size="21" fill="#a03c21" font-weight="bold">If the tier is capped, return HTTP 503 to the client.</text>
-<text x="564" y="541" font-size="20" fill="#132d46">Here one profile is open, so the gateway tries the high targets.</text>
+<text x="564" y="512" font-size="21" fill="#a03c21" font-weight="bold">Each failed target is evicted and the retry moves to the next.</text>
+<text x="564" y="541" font-size="20" fill="#132d46">The gateway tries the high targets in order.</text>
 <text x="792" y="596" font-size="21" fill="#21529b" font-weight="bold">1   Gemini Carbon</text>
 <path d="M564 609 H1020" fill="none" stroke="#21529b" stroke-width="3" marker-end="url(#tip0)"/>
 <text x="792" y="642" font-size="21" fill="#a03c21" font-weight="bold">503   CLI failed</text>
@@ -43,17 +43,17 @@
 <path d="M1020 760 H564" fill="none" stroke="#a03c21" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#tip2)"/>
 <text x="792" y="806" font-size="21" fill="#21529b" font-weight="bold">3   Claude Opus   /   secondary</text>
 <path d="M564 819 H1020" fill="none" stroke="#21529b" stroke-width="3" marker-end="url(#tip0)"/>
-<text x="792" y="852" font-size="21" fill="#a03c21" font-weight="bold">503   Bridge blocks the CLI at its cap</text>
+<text x="792" y="852" font-size="21" fill="#a03c21" font-weight="bold">503   CLI failed</text>
 <path d="M1020 865 H564" fill="none" stroke="#a03c21" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#tip2)"/>
 <text x="792" y="911" font-size="21" fill="#21529b" font-weight="bold">4   Codex Astra</text>
 <path d="M564 924 H1020" fill="none" stroke="#21529b" stroke-width="3" marker-end="url(#tip0)"/>
 <text x="792" y="957" font-size="21" fill="#006c62" font-weight="bold">200   Completion</text>
 <path d="M1020 970 H564" fill="none" stroke="#006c62" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#tip1)"/>
 <text x="354" y="1020" font-size="22" fill="#006c62" font-weight="bold">200 OK</text>
-<text x="354" y="1049" font-size="21" fill="#006c62">X-Subscription-Router-Tier: high</text>
+<text x="354" y="1049" font-size="21" fill="#006c62">served by codex-astra</text>
 <path d="M564 1066 H144" fill="none" stroke="#006c62" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#tip1)"/>
 <rect x="32" y="1095" width="1136" height="130" rx="14" fill="#e8effc" stroke="none" stroke-width="2"/>
-<text x="600" y="1134" font-size="24" fill="#21529b" font-weight="bold">If a login expires</text>
-<text x="600" y="1170" font-size="22" fill="#132d46">The plugin sends a webhook on 401, 403 or a 502 or 503 with a sign-in error.</text>
-<text x="600" y="1202" font-size="22" fill="#132d46">It suppresses repeats for that backend and model until the next HTTP 200.</text>
+<text x="600" y="1134" font-size="24" fill="#21529b" font-weight="bold">Failover on a 429</text>
+<text x="600" y="1170" font-size="22" fill="#132d46">A 429 or 5xx marks the target unhealthy for the eviction time.</text>
+<text x="600" y="1202" font-size="22" fill="#132d46">Later requests skip it until the eviction ends, then it is tried again.</text>
 </svg>

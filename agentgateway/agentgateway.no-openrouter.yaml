@@ -140,60 +140,6 @@ llm:
     - cli
 
   policies:
-    # BEGIN subscription-router
-    # Enabled with AGW_PLUGIN_SO on Linux. Native macOS skips this block.
-    plugins:
-      - name: subscription-router
-        plugin: '__PLUGIN_SO__'
-        order: early
-        config:
-          # Large enough for long Claude Code conversations: a body over the limit
-          # is passed through uninspected, so it gets no OAuth token.
-          maxBodyBytes: 33554432
-          quotaStatusUrl: http://__BRIDGE_HOST__:18780/claude/profiles/status
-          quotaTtlSeconds: 30
-          quotaFile: __HOME__/.config/agentgateway/quota-state.json
-          # Gate the whole tier only when both Claude profiles are exhausted.
-          # Remove a mapping to keep non-Claude fallbacks available on that tier.
-          modelProfiles:
-            super-high: [primary, secondary]
-            high: [primary, secondary]
-            medium: [primary, secondary]
-            low: [primary, secondary]
-          alertStateFile: __HOME__/.config/agentgateway/alert-state.json
-          alertWebhookUrlEnv: SUBSCRIPTION_ROUTER_ALERT_WEBHOOK
-          alertCooldownSeconds: 0
-          toolTierModels:
-            super-high: tools-super-high
-            high: tools-high
-            medium: tools-medium
-            low: tools-low
-          oauthToolTierModels:
-            super-high: oauth-tools-super-high
-            high: oauth-tools-high
-            medium: oauth-tools-medium
-            low: oauth-tools-low
-          # Native OAuth for the gateway-owned Claude accounts (gw-claude-*). The host
-          # token sync (scripts/sync-claude-oauth-tokens.mjs) keeps this file current.
-          # The plugin puts each usable profile's token in its internal header, and
-          # the gw-claude model's requestTransformation turns it into authorization.
-          oauthTokensFile: __HOME__/.config/agentgateway/claude-oauth-tokens.json
-          oauthProfiles:
-            primary: x-agw-claude-primary-auth
-            secondary: x-agw-claude-secondary-auth
-          oauthTierOrder: [primary, secondary]
-          # A pin uses exactly one account and answers 503 when it is unusable.
-          oauthPinModels:
-            pin-claude-primary: primary
-            pin-claude-secondary: secondary
-          # When the primary is unusable, an oauth-tools tier moves to the chain that
-          # starts at the secondary; with neither usable it moves to tools-<tier>.
-          oauthSecondaryTierModels:
-            super-high: oauth-tools-secondary-super-high
-            high: oauth-tools-secondary-high
-            medium: oauth-tools-secondary-medium
-            low: oauth-tools-secondary-low
-    # END subscription-router
     retry:
       attempts: 15
       codes: [429, 500, 502, 503, 504]
@@ -223,8 +169,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: gemini-neon
       visibility: internal
@@ -240,8 +184,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: gemini-hydrogen
       visibility: internal
@@ -257,8 +199,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI -------------------------------------
     - name: claude-opus
@@ -275,8 +215,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-sonnet
       visibility: internal
@@ -292,8 +230,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-fable
       visibility: internal
@@ -309,8 +245,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI, profile "primary" -------------------------
     - name: claude-primary-opus
@@ -327,8 +261,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-primary-sonnet
       visibility: internal
@@ -344,8 +276,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-primary-fable
       visibility: internal
@@ -361,8 +291,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI, profile "secondary" -------------------------
     - name: claude-secondary-opus
@@ -379,8 +307,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-secondary-sonnet
       visibility: internal
@@ -396,8 +322,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-secondary-fable
       visibility: internal
@@ -413,8 +337,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Codex CLI --------------------------------------
     - name: codex-astra
@@ -431,8 +353,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: grok-web (grok.com), last failover priority ------
     - name: grok-web-expert
@@ -449,8 +369,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: grok-web-fast
       visibility: internal
@@ -466,8 +384,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- Anthropic native OAuth / API-key passthrough (tool-capable) -------
     # No apiKey is configured: agentgateway forwards the client's own Claude
@@ -477,160 +393,59 @@ llm:
       provider: anthropic
       params:
         model: claude-fable-5-2
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
 
     - name: anthropic-oauth-opus
       visibility: internal
       provider: anthropic
       params:
         model: claude-opus-5-5
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
 
     - name: anthropic-oauth-sonnet
       visibility: internal
       provider: anthropic
       params:
         model: claude-sonnet-5-5
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
 
     - name: anthropic-oauth-haiku
       visibility: internal
       provider: anthropic
       params:
         model: claude-haiku-4-5
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-
-    # --- Gateway-owned Claude accounts (native /v1/messages, tool-capable) -----
-    # These call api.anthropic.com directly with the OAuth token of the named profile
-    # from claude-profiles.json, so clients need no Claude login. The
-    # subscription-router plugin removes the client's own credentials and puts each
-    # usable profile's token in an internal header; requestTransformation copies
-    # this model's header into authorization and removes both internal headers, so
-    # only the chosen account's token is sent. A profile with no valid token, or one
-    # whose usage gate is closed, is skipped by the plugin before the request is sent.
-    - name: gw-claude-primary-fable
-      visibility: internal
-      provider: anthropic
-      params:
-        model: claude-fable-5-2
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-primary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
           duration: 900s
           consecutiveFailures: 1
 
-    - name: gw-claude-primary-opus
-      visibility: internal
+    # Direct client passthrough for native Anthropic model IDs sent by Claude Code
+    # (for example claude-sonnet-5-5 or claude-haiku-4-5-20251001). No apiKey is set,
+    # so agentgateway forwards the client's own Claude OAuth token or API key.
+    - name: "claude-haiku-*"
       provider: anthropic
-      params:
-        model: claude-opus-5-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-primary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
 
-    - name: gw-claude-primary-sonnet
-      visibility: internal
+    - name: "claude-sonnet-*"
       provider: anthropic
-      params:
-        model: claude-sonnet-5-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-primary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
 
-    - name: gw-claude-primary-haiku
-      visibility: internal
+    - name: "claude-opus-*"
       provider: anthropic
-      params:
-        model: claude-haiku-4-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-primary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
 
-    - name: gw-claude-secondary-fable
-      visibility: internal
+    - name: "claude-fable-*"
       provider: anthropic
-      params:
-        model: claude-fable-5-2
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
-
-    - name: gw-claude-secondary-opus
-      visibility: internal
-      provider: anthropic
-      params:
-        model: claude-opus-5-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
-
-    - name: gw-claude-secondary-sonnet
-      visibility: internal
-      provider: anthropic
-      params:
-        model: claude-sonnet-5-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
-
-    - name: gw-claude-secondary-haiku
-      visibility: internal
-      provider: anthropic
-      params:
-        model: claude-haiku-4-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
 
     # --- Google Vertex AI (optional, after the subscriptions, before OpenRouter) ---
     # Claude on Vertex. Kept only when VERTEX_CLAUDE_PROJECT is set: otherwise
@@ -651,8 +466,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: vertex-sonnet
       visibility: internal
@@ -669,8 +482,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: vertex-haiku
       visibility: internal
@@ -687,8 +498,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # Gemini on Vertex (publisher prefix google/). Kept only when VERTEX_GEMINI_PROJECT
     # is set.
@@ -707,8 +516,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
   # Tier aliases and the grok alias. Virtual model names are what clients request;
   # failover targets are concrete llm.models entries, lower priority first.
@@ -792,110 +599,81 @@ llm:
             - model: grok-web-expert
               priority: 0
 
-    # Select these aliases explicitly for Messages clients, including requests
-    # without tools. The plugin can also select them for tool-bearing requests.
-    # The plugin replaces client auth with the gateway-owned account tokens. The
-    # priority order is primary, secondary, optional Vertex, then optional OpenRouter.
+    # Adaptive routing (ent_auto_router, Solo Enterprise for agentgateway PR #9787).
+    # routing.auto currently has to target concrete llm.models entries: a target that
+    # is itself a virtual model, such as a failover tier, is rejected by validation
+    # ("virtual model target <name> does not match any llm.models entry"). So these
+    # two pick between single models and do not fail over on their own.
+    # auto is for clients that do not send Anthropic credentials (kagent, bots,
+    # model routers). It moves from the cheapest to the most capable model.
+    - name: auto
+      routing:
+        auto:
+          classifier: none
+          models:
+            - model: gemini-hydrogen
+            - model: gemini-neon
+            - model: claude-primary-opus
+
+    # claude-auto is for Claude Code over the Anthropic passthrough models, which
+    # forward the client's own Claude subscription login.
+    - name: claude-auto
+      routing:
+        auto:
+          classifier: none
+          models:
+            - model: anthropic-oauth-haiku
+            - model: anthropic-oauth-sonnet
+            - model: anthropic-oauth-opus
+
+    # Tool-capable tiers for Claude Code and other clients that send their own
+    # Anthropic credential. The anthropic-oauth-* models forward the client's own
+    # Claude subscription login to api.anthropic.com, then fail over to Vertex AI
+    # and OpenRouter on 429 or 5xx.
     - name: oauth-tools-super-high
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-fable
+            - model: anthropic-oauth-fable
               priority: 0
-            - model: gw-claude-secondary-fable
-              priority: 1
             - model: vertex-opus
-              priority: 2
+              priority: 1
 
     - name: oauth-tools-high
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-opus
+            - model: anthropic-oauth-opus
               priority: 0
-            - model: gw-claude-secondary-opus
-              priority: 1
             - model: vertex-opus
-              priority: 2
+              priority: 1
 
     - name: oauth-tools-medium
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-sonnet
+            - model: anthropic-oauth-sonnet
               priority: 0
-            - model: gw-claude-secondary-sonnet
-              priority: 1
             - model: vertex-sonnet
-              priority: 2
+              priority: 1
 
     - name: oauth-tools-low
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-haiku
-              priority: 0
-            - model: gw-claude-secondary-haiku
-              priority: 1
-            - model: vertex-haiku
-              priority: 2
-            - model: vertex-gemini-flash
-              priority: 3
-
-    # The same chains without the primary account. The plugin moves an oauth-tools
-    # request here when the primary has no valid token or its usage gate is closed.
-    - name: oauth-tools-secondary-super-high
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-fable
-              priority: 0
-            - model: vertex-opus
-              priority: 1
-
-    - name: oauth-tools-secondary-high
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-opus
-              priority: 0
-            - model: vertex-opus
-              priority: 1
-
-    - name: oauth-tools-secondary-medium
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-sonnet
-              priority: 0
-            - model: vertex-sonnet
-              priority: 1
-
-    - name: oauth-tools-secondary-low
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-haiku
+            - model: anthropic-oauth-haiku
               priority: 0
             - model: vertex-haiku
               priority: 1
             - model: vertex-gemini-flash
               priority: 2
 
-    # Diagnostic pins must fail if the selected backend is unavailable. The plugin
-    # answers 503 itself when the pinned account has no valid token or is gated.
-    - name: pin-claude-primary
+    # Diagnostic pin: the Anthropic passthrough model only, no fallback.
+    - name: pin-claude-passthrough
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-sonnet
-              priority: 0
-
-    - name: pin-claude-secondary
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-sonnet
+            - model: anthropic-oauth-sonnet
               priority: 0
 
     - name: pin-gcp

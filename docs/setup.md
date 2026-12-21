@@ -8,7 +8,7 @@ This guide takes a new user from a clean Mac to a working gateway on `http://127
 - Node.js 20 or later.
 - Google Chrome, which `gemini-web` and `grok-web` drive.
 - git.
-- Optional: OrbStack (or Docker) if you want the subscription-router plugin. The plugin Dockerfile builds it with Buildx, so a local Rust toolchain is not needed unless you want to run the plugin tests.
+- Optional: OrbStack (or Docker) to run the gateway in a container.
 
 ```sh
 sw_vers -productVersion
@@ -95,7 +95,7 @@ In `~/.config/agentgateway/env`, uncomment and set `VERTEX_CLAUDE_PROJECT` and `
 
 ### Option A: native macOS
 
-The native gateway does not load the subscription-router plugin, because macOS library validation refuses an unsigned library. Tiers must be requested by name (`low`, `medium`, `high`, `super-high`) and `auto` is not available.
+The native gateway runs stock Solo Enterprise for agentgateway with the same config as the container. `auto` and `claude-auto` need a build with adaptive routing (`routing.auto`), such as PR #9787.
 
 ```sh
 scripts/install-macos.sh
@@ -103,7 +103,7 @@ scripts/install-macos.sh
 
 The script checks Node.js and the binary, renders both LaunchAgents for this checkout, installs them in `~/Library/LaunchAgents` and starts them. Run it again after every `git pull`.
 
-### Option B: OrbStack with the plugin
+### Option B: OrbStack
 
 Run step 8A first so the bridge LaunchAgent exists. Start OrbStack, then stop the native gateway, because both use the same ports and database.
 
@@ -115,7 +115,7 @@ docker context use orbstack
 scripts/deploy-orbstack.sh
 ```
 
-The script renders the container config, builds the plugin, validates the config and starts the container. It ends with `agentgateway is ready on http://127.0.0.1:18790`. Run it again after changing the config, the plugin or the env file. To go back to native, stop the container, run `launchctl enable "$gateway"` and rerun `scripts/install-macos.sh`.
+The script renders the container config, validates it and starts the container. No plugin is built. It ends with `agentgateway is ready on http://127.0.0.1:18790`. Run it again after changing the config or the env file. To go back to native, stop the container, run `launchctl enable "$gateway"` and rerun `scripts/install-macos.sh`.
 
 ## 9. Check that it is running
 
@@ -149,7 +149,7 @@ Add this to `~/.claude/settings.json`:
 }
 ```
 
-Leave the `ANTHROPIC_DEFAULT_*_MODEL` variables unset. Use `/model` to switch tiers: `haiku` is `low`, `sonnet` is `medium`, `opus` is `high` and `fable` is `super-high`.
+Leave `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` unset, so Claude Code sends its own subscription login. Leave the `ANTHROPIC_DEFAULT_*_MODEL` variables unset as well: Claude Code sends its own model names, and the `claude-sonnet-*`, `claude-opus-*`, `claude-haiku-*` and `claude-fable-*` models pass them through to Anthropic.
 
 ### OpenCode
 
@@ -175,7 +175,7 @@ Add a provider to your OpenCode config (`~/.config/opencode/opencode.json`):
 }
 ```
 
-The `auto` model needs the plugin, so use Option B for it. The gateway also serves `POST /v1/responses` for clients that use the Responses API.
+The gateway also serves `POST /v1/responses` for clients that use the Responses API.
 
 ### MCP hub (optional)
 

@@ -16,34 +16,34 @@ test('bridge children and usage polls do not inherit the client gateway', async 
   assert.equal(result.code, 0);
   assert.ok(blocked.every(key => env[key] === 'gateway'));
 });
-
+// Option 1: stock Solo Enterprise for agentgateway with no custom plugin. Claude Code
+// sends its own subscription login, and the anthropic-oauth-* models forward it.
 for (const variant of ['agentgateway', 'agentgateway.no-openrouter']) {
-  const text = readFileSync(new URL(`../../agentgateway/${variant}.yaml`, import.meta.url), 'utf8');
+  const text = readFileSync(new URL('../../agentgateway/' + variant + '.yaml', import.meta.url), 'utf8');
   const blocks = new Map(text.split(/^    - name: /m).slice(1).map(entry => {
     const [name, ...lines] = entry.split('\n');
     return [name, lines.join('\n')];
   }));
-  const INTERNAL = 'x-agw-claude-primary-auth, x-agw-claude-secondary-auth';
   const targets = name => [...blocks.get(name).matchAll(/- model: (\S+)/g)].map(match => match[1]);
+
+  test(variant + ': no plugin, no gateway-owned Claude accounts and no internal auth headers', () => {
+    assert.doesNotMatch(text, /plugins:|subscription-router|gw-claude-|x-agw-claude|__PLUGIN_SO__/);
+  });
+
   for (const [tier, family] of Object.entries({ low: 'haiku', medium: 'sonnet', high: 'opus', 'super-high': 'fable' })) {
-    test(`${variant}: ${tier} native CLI targets cannot call either CLI through the bridge`, () => {
-      const chain = targets(`oauth-tools-${tier}`);
-      const accounts = ['primary', 'secondary'];
-      assert.deepEqual(chain.slice(0, 2), accounts.map(name => `gw-claude-${name}-${family}`));
-      for (const [i, account] of accounts.entries()) {
-        const backend = blocks.get(chain[i]);
-        assert.match(backend, /provider: anthropic/);
-        // Direct to Anthropic: no baseUrl, and the token comes from the plugin's internal header.
-        assert.doesNotMatch(backend, /baseUrl/);
-        assert.ok(backend.includes(`authorization: 'request.headers["x-agw-claude-${account}-auth"]'`));
-        assert.ok(backend.includes(`remove: [${INTERNAL}]`));
-        assert.doesNotMatch(backend, /requestHeaders:/);
-        assert.match(backend, /response.code == 429 \|\| response.code >= 500/);
+    test(variant + ': oauth-tools-' + tier + ' passes the client login to Anthropic, then Vertex AI or OpenRouter', () => {
+      const chain = targets('oauth-tools-' + tier);
+      assert.equal(chain[0], 'anthropic-oauth-' + family);
+      const backend = blocks.get(chain[0]);
+      assert.match(backend, /provider: anthropic/);
+      // Direct to Anthropic with the client's own credential: no baseUrl and no apiKey.
+      assert.doesNotMatch(backend, /^ *baseUrl:|^ *apiKey:|requestTransformation:/m);
+      assert.match(backend, /response.code == 429 \|\| response.code >= 500/);
+      for (const name of chain.slice(1)) assert.match(blocks.get(name), /provider: (vertex|openrouter)/);
+      if (!variant.endsWith('no-openrouter')) {
+        assert.ok(chain.slice(1).some(name => /provider: openrouter/.test(blocks.get(name))));
       }
-      for (const name of chain.slice(2)) assert.match(blocks.get(name), /provider: (vertex|openrouter)/);
-      const secondary = targets(`oauth-tools-secondary-${tier}`);
-      assert.deepEqual(secondary, [`gw-claude-secondary-${family}`, ...chain.slice(2)]);
-      const responses = `responses-${tier}`;
+      const responses = 'responses-' + tier;
       if (variant.endsWith('no-openrouter')) {
         assert.ok(!blocks.has(responses));
       } else {
@@ -53,19 +53,23 @@ for (const variant of ['agentgateway', 'agentgateway.no-openrouter']) {
     });
   }
 
-  test(`${variant}: only gateway-owned Claude models can read the internal auth headers`, () => {
-    assert.doesNotMatch(text, /:18782/);
-    const models = text.slice(text.indexOf('\n  models:\n'), text.indexOf('\n  virtualModels:\n'));
-    const names = [...models.matchAll(/^    - name: (\S+)$/gm)].map(match => match[1]);
-    assert.ok(names.length > 8);
-    for (const name of names) {
+  test(variant + ': auto and claude-auto use adaptive routing over concrete models', () => {
+    for (const name of ['auto', 'claude-auto']) {
       const block = blocks.get(name);
-      if (name.startsWith('gw-claude-')) {
-        assert.match(block, /requestTransformation:/, name);
-      } else {
-        assert.ok(block.includes(`requestHeaders:\n        remove: [${INTERNAL}]`), name);
-        assert.doesNotMatch(block, /x-agw-claude-[a-z]+-auth"\]/, name);
-      }
+      assert.ok(block, name);
+      assert.match(block, /routing:\n {8}auto:\n/);
+      const models = targets(name);
+      assert.ok(models.length >= 2, name);
+      for (const model of models) assert.ok(blocks.has(model), name + ' target ' + model + ' must be an llm.models entry');
+    }
+    for (const model of targets('claude-auto')) assert.match(blocks.get(model), /provider: anthropic/);
+  });
+
+  test(variant + ': native Anthropic model IDs pass straight through', () => {
+    for (const name of ['"claude-haiku-*"', '"claude-sonnet-*"', '"claude-opus-*"', '"claude-fable-*"']) {
+      assert.ok(blocks.has(name), name);
+      assert.match(blocks.get(name), /provider: anthropic/);
+      assert.doesNotMatch(blocks.get(name), /apiKey/);
     }
   });
 }

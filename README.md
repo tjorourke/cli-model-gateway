@@ -2,13 +2,14 @@
 
 My scripts use my Gemini, Claude, Codex and Grok subscriptions through one OpenAI-compatible endpoint on my Mac. The bridge runs the CLIs with their existing logins. I can change which account gets tried first, cap a second account and choose whether to pay per token through Vertex AI or OpenRouter if a CLI fails.
 
-The supplied config is for Solo Enterprise for agentgateway. I run the gateway in OrbStack for automatic tier selection, quota checks and login alerts. You can also run it directly on macOS without the plugin. Open-source agentgateway can use the same [bridge endpoints](cli-openai-bridge/README.md) with its own config.
+The supplied config is for stock Solo Enterprise for agentgateway, with no custom plugin. I run the gateway in OrbStack, and it can also run directly on macOS. The `auto` and `claude-auto` models use the adaptive routing (`routing.auto`) from Solo Enterprise for agentgateway PR #9787. Open-source agentgateway can use the same [bridge endpoints](cli-openai-bridge/README.md) with its own config.
 
 ## Documentation
 
 - [Setup guide for macOS](docs/setup.md)
 - [Routing Vertex AI through a corporate gateway](docs/vertex-corporate-gateway.md)
-- [Native CLI gateway: claude, opencode and codex through one endpoint, with gateway-owned Claude accounts](docs/native-cli-gateway.md)
+- [Native CLI gateway: claude, opencode and codex through one endpoint](docs/native-cli-gateway.md)
+- [agent-launcher: one front door to claude, codex and opencode](docs/agent-launcher.md)
 - [Rendered native config example](agentgateway/agentgateway.rendered.example.yaml)
 - [Claude profiles example](claude-profiles.example.json)
 - [Agent skill for setting up the gateway](skills/setup-subscription-model-gateway/SKILL.md)
@@ -18,7 +19,7 @@ The supplied config is for Solo Enterprise for agentgateway. I run the gateway i
 ![Architecture overview](docs/architecture.svg)
 
 - **On the Mac.** Clients call `http://127.0.0.1:18790/v1`. Compose publishes the proxy, UI, admin and stats ports on loopback only. The bridge listens on `127.0.0.1:18780`.
-- **In OrbStack.** The Rust plugin chooses a tier for `auto` and checks the quota. For each permitted request, agentgateway tries the targets for the alias in order. It calls the bridge for CLI targets and contacts Vertex AI and OpenRouter directly when configured.
+- **In OrbStack.** Stock Solo Enterprise for agentgateway serves the tiers, with no plugin loaded. For `auto`, adaptive routing picks one of the listed models. For a failover alias, agentgateway tries the targets for the alias in order. It calls the bridge for CLI targets and contacts Vertex AI and OpenRouter directly when configured.
 - **One CLI run per bridge attempt.** `cli-openai-bridge` turns each chat completion into one run of `gemini-web`, `claude`, `codex` or `grok-web`, with a route and a queue per backend, and reports every failure as an HTTP status that agentgateway can act on.
 - **Fail-closed usage gating.** A Claude profile with a usage cap is checked through the CLI's `get_usage` request, which uses no tokens. At the cap, on overage, or without a fresh reading the bridge answers 503 at once, so the request moves to the next target and the account is not run past its limit.
 - **Timeout hierarchy.** The web CLIs time out after 100 seconds and the bridge stops them after 120. The bridge stops `claude` and `codex` after 180 seconds without output (`BRIDGE_IDLE_TIMEOUT_MS`), and every stdout or stderr chunk resets that timer, with a hard cap of 840 seconds (`BRIDGE_MAX_TIMEOUT_MS`). The gateway allows 870 seconds per attempt and 900 seconds for the whole request.
@@ -30,9 +31,8 @@ The supplied config is for Solo Enterprise for agentgateway. I run the gateway i
 | `gemini-web/` | `gemini-web` CLI, which drives gemini.google.com with Playwright and a local browser profile. |
 | `grok-web/` | `grok-web` CLI, which drives grok.com the same way. |
 | `agentgateway/` | Gateway configs, `docker-compose.yml` and `scripts/run-agentgateway.sh`. |
-| `plugins/subscription-router/` | Native Rust plugin and Dockerfile for the Linux build. |
-| `launchd/` | LaunchAgent templates for the bridge, agentgateway and the Claude token sync. |
-| `scripts/` | `install-macos.sh`, which renders, installs and restarts the LaunchAgents, `deploy-orbstack.sh`, `smoke-test.sh`, `sync-claude-oauth-tokens.mjs` and `verify-native-cli.py`. |
+| `launchd/` | LaunchAgent templates for the bridge and agentgateway. |
+| `scripts/` | `install-macos.sh`, which renders, installs and restarts the LaunchAgents, `deploy-orbstack.sh`, `smoke-test.sh`, `agent-launcher` (with the `agent-loop` symlink) and `verify-native-cli.py`. |
 | `env.example`, `claude-profiles.example.json` | Samples for the two files that live in `~/.config/agentgateway`. |
 
 The checkout can live in any directory. The LaunchAgents, the run script and the `gemini-web` and `grok-web` launchers all run the code in the checkout that `scripts/install-macos.sh` was run from.
@@ -43,7 +43,7 @@ For remote access I use [Tailscale Serve](#tailscale-serve). Neither the proxy n
 
 ![Request and failover sequence](docs/request-sequence.svg)
 
-The client sends `POST /v1/chat/completions` with `"model": "auto"` and `X-Task-Kind: code`. The plugin selects `high`. The primary Claude profile is open and there is no manual cap, so the request can go ahead.
+The client sends `POST /v1/chat/completions` with `"model": "high"`. agentgateway tries the targets of the `high` tier in priority order.
 
 1. agentgateway sends the request to the bridge for `gemini-carbon` (priority 0). The CLI fails or times out, the bridge answers 503, and agentgateway evicts the target for 900 seconds and retries.
 2. `claude-primary-opus` (priority 1) is rate limited or fails. It is evicted in the same way.
@@ -52,56 +52,22 @@ The client sends `POST /v1/chat/completions` with `"model": "auto"` and `X-Task-
 
 If Codex also fails, the remaining targets are Vertex AI and OpenRouter when configured, then `grok-web`.
 
-## The subscription-router plugin
+## Adaptive routing with auto and claude-auto
 
-The [native Rust plugin](plugins/subscription-router/) runs inside Solo Enterprise for agentgateway. Solo signs its macOS binary with Hardened Runtime and library validation enabled. An unsigned third-party `.dylib` has no matching Team ID, so macOS refuses to load it. The native Mac start script leaves the plugin out of the rendered config.
+`auto` and `claude-auto` are virtual models with `routing.auto`, the adaptive routing in Solo Enterprise for agentgateway PR #9787. The gateway scores the prompt, picks one of the listed models, and keeps a session on the model it picked. The Routing and Savings pages in the Enterprise UI of that build show what was chosen.
 
-I run `agentgateway-enterprise:2026.12.2` in an OrbStack Linux container on the Mac. It loads the Linux `.so` and reaches the host bridge at `http://host.docker.internal:18780`. The bridge stays on loopback and the CLI logins and browser profiles stay on the Mac.
+| Model | For | Models, cheapest to most capable |
+| --- | --- | --- |
+| `auto` | kagent, bots and other clients that do not send Anthropic credentials | `gemini-hydrogen`, `gemini-neon`, `claude-primary-opus` (all through `cli-openai-bridge`) |
+| `claude-auto` | Claude Code, over the Anthropic passthrough | `anthropic-oauth-haiku`, `anthropic-oauth-sonnet`, `anthropic-oauth-opus` |
 
-### Choosing a tier automatically
+`routing.auto` currently has to target concrete `llm.models` entries. In PR #9787 a target that is itself a virtual model, such as a failover tier, fails validation with `virtual model target <name> does not match any llm.models entry`. So `auto` and `claude-auto` choose between single models and do not fail over on their own. Ask for `low`, `medium`, `high` or `oauth-tools-<tier>` when you want failover.
 
-Send `"model": "auto"` to `POST /v1/chat/completions` or `POST /v1/responses`. The plugin uses the first rule that matches.
+## agent-launcher
 
-1. `X-Task-Kind` takes precedence. For example, `review` selects `super-high`, `code` selects `high`, `summarise` selects `medium` and `triage` selects `low`. Set `taskKindTiers` to add or change a mapping.
-2. `X-Caller` selects the tier you set for that caller in `callerTiers`. The sample has no caller mappings.
-3. Otherwise the plugin estimates prompt complexity. Tools, more than 12,000 characters or at least two fenced code blocks select `high`. A plain prompt of 1 to 299 characters without code fences selects `low`. Everything else goes to `medium`.
+`scripts/agent-launcher` runs one prompt through `claude`, `codex` or `opencode` and moves to the next one when a CLI hits a quota or rate limit, has expired auth, is missing, exits non-zero or times out. The `claude` step expands to one step per signed-in Claude profile, most headroom first. `scripts/agent-loop` is a symlink to it, so older commands keep working.
 
-The `X-Subscription-Router-Tier` response header tells you which tier was used. You can still request an alias directly. The plugin inspects bodies up to 2 MiB in the supplied config.
-
-### Centralised subscription quota checks
-
-The plugin checks both automatic and explicit model requests before agentgateway tries any target. To stop requests to `low`, put this in `~/.config/agentgateway/quota-state.json`.
-
-```json
-{"cappedModels": {"low": "reason"}, "maxUsagePct": 95}
-```
-
-Replace `reason` with your reason for the cap. Remove the entry to allow the tier again. The plugin picks up changes without a restart.
-
-For tiers listed in `modelProfiles`, the plugin polls `quotaStatusUrl` (`http://host.docker.internal:18780/claude/profiles/status`) on demand with a 30-second TTL. A profile counts as exhausted if it is closed or either its five-hour or seven-day usage reaches `maxUsagePct`. The sample gates each of the four tiers only when both Claude profiles are exhausted. This stops **all** targets for that tier, including Gemini and Codex. Remove the tier from `modelProfiles` to keep those fallbacks available.
-
-The poll fails open. If it fails, the plugin discards the old reading and tries again after 30 seconds. Manual caps still apply and the bridge still fails closed for a capped Claude account without a fresh reading.
-
-A blocked request returns HTTP 503 with `x-subscription-router-gated: manual-cap` or `x-subscription-router-gated: profiles-exhausted` and `Retry-After: 60`. No CLI runs.
-
-### Alerts when a login expires
-
-Set `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK` in `~/.config/agentgateway/env` and redeploy. The plugin immediately posts JSON for HTTP 401 or 403, or for a 502 or 503 whose body contains a sign-in error such as `relogin_required`. Its own quota responses never trigger alerts.
-
-For Bearer authentication, set `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN` in the same environment file and redeploy. Keep the token in the environment only, never in YAML. The optional `alertWebhookTokenEnv` setting names a different environment variable if needed. At startup the plugin trims the value and omits the `Authorization` header if the variable is unset or blank.
-
-```json
-{
-  "event": "auth_expiry",
-  "backend": "custom",
-  "model": "high",
-  "status": 503,
-  "detail": "login required",
-  "timestamp": "2026-12-01T12:00:00Z"
-}
-```
-
-Use a trusted endpoint as `detail` can include part of the error response. With `alertCooldownSeconds: 0`, the plugin records delivery in `~/.config/agentgateway/alert-state.json` and suppresses repeats for that backend and model across restarts. Sign in again on the Mac. The next HTTP 200 for the same pair clears the record automatically, so a later expiry sends a new alert.
+For every claude launch, agent-launcher sets `ANTHROPIC_BASE_URL` to the gateway and removes `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY`, so Claude Code sends its own subscription login through the gateway. It also removes old `oauth-tools-*` model pins. Settings live in `~/.config/agent-launcher/config.env`, falling back to `~/.config/agent-loop/config.env`, and `AGENT_LAUNCHER_*` variables are read before the older `AGENT_LOOP_*` names. See [agent-launcher](docs/agent-launcher.md).
 
 ## Solo Enterprise for agentgateway
 
@@ -112,7 +78,7 @@ Use a trusted endpoint as `detail` can include part of the error response. With 
 - A SQLite database at `~/.config/agentgateway/data.db` backs the UI's Analytics and Logs pages.
 - Admin and stats listeners are on `127.0.0.1:15000` and `127.0.0.1:15020`.
 
-Once the quota check passes, agentgateway tries the targets for the chosen alias in this order.
+For a failover alias, agentgateway tries the targets in this order.
 
 | Alias | Tried in order |
 | --- | --- |
@@ -122,6 +88,9 @@ Once the quota check passes, agentgateway tries the targets for the chosen alias
 | `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-haiku-4-5` (`vertex-haiku`, optional), Vertex `google/gemini-2.5-flash` (`vertex-gemini-flash`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
 | `image` | OpenRouter `google/gemini-nano-banana-3` (direct) |
 | `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
+| `auto` | adaptive routing over `gemini-hydrogen`, `gemini-neon`, `claude-primary-opus` |
+| `claude-auto` | adaptive routing over `anthropic-oauth-haiku`, `anthropic-oauth-sonnet`, `anthropic-oauth-opus` |
+| `oauth-tools-low`, `oauth-tools-medium`, `oauth-tools-high`, `oauth-tools-super-high` | the matching `anthropic-oauth-*` passthrough model, then Vertex AI, then OpenRouter |
 
 Use `super-high` for planning, architecture, debugging and reviews. It tries Claude Fable on both accounts before Codex. The bridge passes the fixed model ID `claude-fable-5-2` to Claude. The `high` tier uses Opus for Claude requests, so everyday coding does not use the Fable allowance.
 
@@ -220,9 +189,9 @@ docker context use orbstack
 scripts/deploy-orbstack.sh
 ```
 
-The script renders `~/.config/agentgateway/run/container.yaml`, builds the Linux plugin for the Docker engine's architecture with Buildx and installs it in `~/.config/agentgateway/plugins/`. It uses [agentgateway/docker-compose.yml](agentgateway/docker-compose.yml) to validate the config, recreate the gateway and check `http://127.0.0.1:18790/v1/models`. Compose mounts the config directory at `/gateway/.config/agentgateway` and the plugin directory read-only at `/plugins`.
+The script renders `~/.config/agentgateway/run/container.yaml`. It uses [agentgateway/docker-compose.yml](agentgateway/docker-compose.yml) to validate the config, recreate the gateway and check `http://127.0.0.1:18790/v1/models`. Compose mounts the config directory at `/gateway/.config/agentgateway`. No plugin is built or mounted.
 
-Run `scripts/deploy-orbstack.sh` again after changing the gateway config, plugin or env file. The macOS installer tries to start all its LaunchAgents. To switch back, stop the container first, run `launchctl enable "$gateway"` in the same shell and rerun `scripts/install-macos.sh`.
+Run `scripts/deploy-orbstack.sh` again after changing the gateway config or env file. The macOS installer tries to start all its LaunchAgents. To switch back, stop the container first, run `launchctl enable "$gateway"` in the same shell and rerun `scripts/install-macos.sh`.
 
 ## Env file
 
@@ -238,7 +207,7 @@ Secrets live outside the repository in `~/.config/agentgateway/env`. `env.exampl
 
 Then edit the copy: set `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, and either set `OPENROUTER_API_KEY` or delete that line. To use Vertex AI, uncomment and set the `VERTEX_` lines.
 
-`run-agentgateway.sh` reads this file as data and never executes it. Compose also passes the env file to the container, so keep it specific to the gateway. The run script reads only `KEY=VALUE` lines for `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, `OPENROUTER_API_KEY`, `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK`, `SUBSCRIPTION_ROUTER_ALERT_WEBHOOK_TOKEN`, `VERTEX_CLAUDE_PROJECT`, `VERTEX_GEMINI_PROJECT` and `VERTEX_REGION`. The value may be wrapped in single or double quotes, comments and blank lines are skipped, and every other line is ignored. Nothing from the file is printed. The script refuses to start, naming the file, if it is a symbolic link, is not owned by you, or can be accessed by group or others (`chmod 600` fixes the last). It also sets `umask 077`, so the SQLite database is created private.
+`run-agentgateway.sh` reads this file as data and never executes it. Compose also passes the env file to the container, so keep it specific to the gateway. The run script reads only `KEY=VALUE` lines for `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY`, `OPENROUTER_API_KEY`, `VERTEX_CLAUDE_PROJECT`, `VERTEX_GEMINI_PROJECT` and `VERTEX_REGION`. The value may be wrapped in single or double quotes, comments and blank lines are skipped, and every other line is ignored. Nothing from the file is printed. The script refuses to start, naming the file, if it is a symbolic link, is not owned by you, or can be accessed by group or others (`chmod 600` fixes the last). It also sets `umask 077`, so the SQLite database is created private.
 
 `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` is required. `OPENROUTER_API_KEY` is optional: without it `run-agentgateway.sh` starts the gateway with `agentgateway.no-openrouter.yaml` (unless `AGENTGATEWAY_CONFIG` is set), exports no placeholder key, and the CLI-backed models work as normal. Never put either key in `agentgateway.yaml` or commit them. The `.gitignore` excludes env files, keys and databases.
 
@@ -258,9 +227,8 @@ They can be set in the env file or in the environment of `run-agentgateway.sh`. 
 | --- | --- | --- |
 | `local.subscription-model-gateway.bridge` | the bridge on `127.0.0.1:18780` | `~/Library/Logs/cli-openai-bridge.log` |
 | `local.subscription-model-gateway.agentgateway` | `run-agentgateway.sh` | `~/Library/Logs/agentgateway-cli.log` |
-| `local.subscription-model-gateway.token-sync` | `scripts/sync-claude-oauth-tokens.mjs` every 300 seconds | `~/Library/Logs/claude-oauth-token-sync.log` |
 
-The bridge and agentgateway start at login and are restarted if they exit. The token sync runs at login and then every five minutes. It copies each Claude profile's OAuth token into `~/.config/agentgateway/claude-oauth-tokens.json` (mode 0600) for the subscription-router plugin, and has no server or port (see [native CLI gateway setup](docs/native-cli-gateway.md)). The repository holds them as `launchd/<label>.plist.template`, and `scripts/install-macos.sh` renders, installs and restarts them. The bridge agent runs `cli-openai-bridge/src/server.js` from this repository with `GEMINI_WEB_BIN` set to `gemini-web/gemini-web.sh` and `GROK_WEB_BIN` set to `grok-web/grok-web.sh`, so neither depends on what `~/.local/bin` links to.
+The bridge and agentgateway start at login and are restarted if they exit. The repository holds them as `launchd/<label>.plist.template`, and `scripts/install-macos.sh` renders and installs them. It also stops and removes the retired `local.subscription-model-gateway.token-sync` and `local.subscription-model-gateway.injector` agents if they are still installed.
 
 To stop one: `launchctl bootout gui/$(id -u)/<label>`.
 
@@ -390,54 +358,6 @@ llm:
     - cli
 
   policies:
-    # BEGIN subscription-router
-    # Enabled with AGW_PLUGIN_SO on Linux. Native macOS skips this block.
-    plugins:
-      - name: subscription-router
-        plugin: '__PLUGIN_SO__'
-        order: early
-        config:
-          # A body over the limit is not inspected, so it gets no OAuth token.
-          maxBodyBytes: 33554432
-          quotaStatusUrl: http://__BRIDGE_HOST__:18780/claude/profiles/status
-          quotaTtlSeconds: 30
-          quotaFile: __HOME__/.config/agentgateway/quota-state.json
-          # Gate the whole tier only when both Claude profiles are exhausted.
-          # Remove a mapping to keep non-Claude fallbacks available on that tier.
-          modelProfiles:
-            super-high: [primary, secondary]
-            high: [primary, secondary]
-            medium: [primary, secondary]
-            low: [primary, secondary]
-          alertStateFile: __HOME__/.config/agentgateway/alert-state.json
-          alertWebhookUrlEnv: SUBSCRIPTION_ROUTER_ALERT_WEBHOOK
-          alertCooldownSeconds: 0
-          toolTierModels:
-            super-high: tools-super-high
-            high: tools-high
-            medium: tools-medium
-            low: tools-low
-          oauthToolTierModels:
-            super-high: oauth-tools-super-high
-            high: oauth-tools-high
-            medium: oauth-tools-medium
-            low: oauth-tools-low
-          # Native OAuth for the gw-claude-* accounts. scripts/sync-claude-oauth-tokens.mjs
-          # keeps the token file current on the host.
-          oauthTokensFile: __HOME__/.config/agentgateway/claude-oauth-tokens.json
-          oauthProfiles:
-            primary: x-agw-claude-primary-auth
-            secondary: x-agw-claude-secondary-auth
-          oauthTierOrder: [primary, secondary]
-          oauthPinModels:
-            pin-claude-primary: primary
-            pin-claude-secondary: secondary
-          oauthSecondaryTierModels:
-            super-high: oauth-tools-secondary-super-high
-            high: oauth-tools-secondary-high
-            medium: oauth-tools-secondary-medium
-            low: oauth-tools-secondary-low
-    # END subscription-router
     retry:
       attempts: 15
       codes: [429, 500, 502, 503, 504]
@@ -469,8 +389,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: gemini-neon
       visibility: internal
@@ -486,8 +404,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: gemini-hydrogen
       visibility: internal
@@ -503,8 +419,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI -------------------------------------
     - name: claude-opus
@@ -521,8 +435,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-sonnet
       visibility: internal
@@ -538,8 +450,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-fable
       visibility: internal
@@ -555,8 +465,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI, profile "primary" -------------------------
     - name: claude-primary-opus
@@ -573,8 +481,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-primary-sonnet
       visibility: internal
@@ -590,8 +496,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-primary-fable
       visibility: internal
@@ -607,8 +511,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI, profile "secondary" -------------------------
     - name: claude-secondary-opus
@@ -625,8 +527,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-secondary-sonnet
       visibility: internal
@@ -642,8 +542,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-secondary-fable
       visibility: internal
@@ -659,8 +557,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Codex CLI --------------------------------------
     - name: codex-astra
@@ -677,8 +573,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: grok-web (grok.com), last failover priority ------
     - name: grok-web-expert
@@ -695,8 +589,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: grok-web-fast
       visibility: internal
@@ -712,8 +604,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- Anthropic native OAuth / API-key passthrough (tool-capable) -------
     # No apiKey is configured: agentgateway forwards the client's own Claude
@@ -723,155 +613,59 @@ llm:
       provider: anthropic
       params:
         model: claude-fable-5-2
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
 
     - name: anthropic-oauth-opus
       visibility: internal
       provider: anthropic
       params:
         model: claude-opus-5-5
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
 
     - name: anthropic-oauth-sonnet
       visibility: internal
       provider: anthropic
       params:
         model: claude-sonnet-5-5
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
 
     - name: anthropic-oauth-haiku
       visibility: internal
       provider: anthropic
       params:
         model: claude-haiku-4-5
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-
-    # --- Gateway-owned Claude accounts (native /v1/messages, tool-capable) -----
-    # Direct to api.anthropic.com. The plugin puts each usable profile's token in an
-    # internal header; requestTransformation turns this model's one into authorization.
-    - name: gw-claude-primary-fable
-      visibility: internal
-      provider: anthropic
-      params:
-        model: claude-fable-5-2
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-primary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
           duration: 900s
           consecutiveFailures: 1
 
-    - name: gw-claude-primary-opus
-      visibility: internal
+    # Direct client passthrough for native Anthropic model IDs sent by Claude Code
+    # (for example claude-sonnet-5-5 or claude-haiku-4-5-20251001). No apiKey is set,
+    # so agentgateway forwards the client's own Claude OAuth token or API key.
+    - name: "claude-haiku-*"
       provider: anthropic
-      params:
-        model: claude-opus-5-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-primary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
 
-    - name: gw-claude-primary-sonnet
-      visibility: internal
+    - name: "claude-sonnet-*"
       provider: anthropic
-      params:
-        model: claude-sonnet-5-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-primary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
 
-    - name: gw-claude-primary-haiku
-      visibility: internal
+    - name: "claude-opus-*"
       provider: anthropic
-      params:
-        model: claude-haiku-4-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-primary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
 
-    - name: gw-claude-secondary-fable
-      visibility: internal
+    - name: "claude-fable-*"
       provider: anthropic
-      params:
-        model: claude-fable-5-2
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
-
-    - name: gw-claude-secondary-opus
-      visibility: internal
-      provider: anthropic
-      params:
-        model: claude-opus-5-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
-
-    - name: gw-claude-secondary-sonnet
-      visibility: internal
-      provider: anthropic
-      params:
-        model: claude-sonnet-5-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
-
-    - name: gw-claude-secondary-haiku
-      visibility: internal
-      provider: anthropic
-      params:
-        model: claude-haiku-4-5
-      requestTransformation:
-        set:
-          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
-      health:
-        unhealthyExpression: "response.code == 429 || response.code >= 500"
-        eviction:
-          duration: 900s
-          consecutiveFailures: 1
 
     # --- Google Vertex AI (optional, after the subscriptions, before OpenRouter) ---
     # Claude on Vertex, kept only when VERTEX_CLAUDE_PROJECT is set (see env.example).
@@ -891,8 +685,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: vertex-sonnet
       visibility: internal
@@ -909,8 +701,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: vertex-haiku
       visibility: internal
@@ -927,8 +717,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # Gemini on Vertex (publisher prefix google/), kept only when VERTEX_GEMINI_PROJECT
     # is set.
@@ -947,8 +735,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- OpenRouter overflow (internal, after the CLIs and Vertex, before grok-web) --
     - name: or-high
@@ -962,8 +748,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: or-medium
       visibility: internal
@@ -976,8 +760,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: or-low
       visibility: internal
@@ -990,8 +772,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # OpenRouter steps of super-high: Claude Fable, then Gemini.
     - name: or-super-high-fable
@@ -1005,8 +785,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: or-super-high-gemini
       visibility: internal
@@ -1019,8 +797,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # Second target of the public "grok" virtual model, behind grok-web-expert.
     - name: or-grok
@@ -1034,8 +810,6 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- OpenRouter model requestable directly -----------------------------
     - name: image
@@ -1044,8 +818,6 @@ llm:
       params:
         model: google/gemini-nano-banana-3
         apiKey: "$OPENROUTER_API_KEY"
-      requestHeaders:
-        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
   # Tier aliases and the grok alias. Virtual model names are what clients request;
   # failover targets are concrete llm.models entries, lower priority first. Change the
@@ -1142,105 +914,77 @@ llm:
             - model: or-grok
               priority: 1
 
-    # Gateway accounts first, followed by optional Vertex and OpenRouter.
-    # Explicit aliases keep even tool-free requests off the CLI bridge.
+    # Adaptive routing (ent_auto_router, Solo Enterprise for agentgateway PR #9787).
+    # routing.auto currently has to target concrete llm.models entries: a target that
+    # is itself a virtual model, such as a failover tier, is rejected by validation
+    # ("virtual model target <name> does not match any llm.models entry"). So these
+    # two pick between single models and do not fail over on their own.
+    # auto is for clients that do not send Anthropic credentials (kagent, bots,
+    # model routers). It moves from the cheapest to the most capable model.
+    - name: auto
+      routing:
+        auto:
+          classifier: none
+          models:
+            - model: gemini-hydrogen
+            - model: gemini-neon
+            - model: claude-primary-opus
+
+    # claude-auto is for Claude Code over the Anthropic passthrough models, which
+    # forward the client's own Claude subscription login.
+    - name: claude-auto
+      routing:
+        auto:
+          classifier: none
+          models:
+            - model: anthropic-oauth-haiku
+            - model: anthropic-oauth-sonnet
+            - model: anthropic-oauth-opus
+
+    # Tool-capable tiers for Claude Code and other clients that send their own
+    # Anthropic credential. The anthropic-oauth-* models forward the client's own
+    # Claude subscription login to api.anthropic.com, then fail over to Vertex AI
+    # and OpenRouter on 429 or 5xx.
     - name: oauth-tools-super-high
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-fable
+            - model: anthropic-oauth-fable
               priority: 0
-            - model: gw-claude-secondary-fable
-              priority: 1
             - model: vertex-opus
-              priority: 2
+              priority: 1
             - model: or-super-high-fable
-              priority: 3
+              priority: 2
             - model: or-super-high-gemini
-              priority: 4
+              priority: 3
 
     - name: oauth-tools-high
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-opus
+            - model: anthropic-oauth-opus
               priority: 0
-            - model: gw-claude-secondary-opus
-              priority: 1
             - model: vertex-opus
-              priority: 2
+              priority: 1
             - model: or-high
-              priority: 3
+              priority: 2
 
     - name: oauth-tools-medium
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-sonnet
+            - model: anthropic-oauth-sonnet
               priority: 0
-            - model: gw-claude-secondary-sonnet
-              priority: 1
             - model: vertex-sonnet
-              priority: 2
+              priority: 1
             - model: or-medium
-              priority: 3
+              priority: 2
 
     - name: oauth-tools-low
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-haiku
-              priority: 0
-            - model: gw-claude-secondary-haiku
-              priority: 1
-            - model: vertex-haiku
-              priority: 2
-            - model: vertex-gemini-flash
-              priority: 3
-            - model: or-low
-              priority: 4
-
-    # The same chains without the primary account, used when it is unusable.
-    - name: oauth-tools-secondary-super-high
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-fable
-              priority: 0
-            - model: vertex-opus
-              priority: 1
-            - model: or-super-high-fable
-              priority: 2
-            - model: or-super-high-gemini
-              priority: 3
-
-    - name: oauth-tools-secondary-high
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-opus
-              priority: 0
-            - model: vertex-opus
-              priority: 1
-            - model: or-high
-              priority: 2
-
-    - name: oauth-tools-secondary-medium
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-sonnet
-              priority: 0
-            - model: vertex-sonnet
-              priority: 1
-            - model: or-medium
-              priority: 2
-
-    - name: oauth-tools-secondary-low
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-haiku
+            - model: anthropic-oauth-haiku
               priority: 0
             - model: vertex-haiku
               priority: 1
@@ -1249,19 +993,12 @@ llm:
             - model: or-low
               priority: 3
 
-    # Pins use one account and answer 503 when it is unusable.
-    - name: pin-claude-primary
+    # Diagnostic pin: the Anthropic passthrough model only, no fallback.
+    - name: pin-claude-passthrough
       routing:
         failover:
           targets:
-            - model: gw-claude-primary-sonnet
-              priority: 0
-
-    - name: pin-claude-secondary
-      routing:
-        failover:
-          targets:
-            - model: gw-claude-secondary-sonnet
+            - model: anthropic-oauth-sonnet
               priority: 0
 
     - name: pin-gcp
@@ -1369,25 +1106,21 @@ llm:
 
 ## Anthropic Messages API and Claude Code
 
-The `cli` gateway on `127.0.0.1:18790` also serves the Anthropic Messages API: `POST /v1/messages` (plain or streaming) and `POST /v1/messages/count_tokens`. agentgateway translates the Anthropic request and response shape for each backend, so the same tiers serve Claude Code and other Anthropic clients.
+The `cli` gateway on `127.0.0.1:18790` also serves the Anthropic Messages API: `POST /v1/messages` (plain or streaming) and `POST /v1/messages/count_tokens`.
 
-The subscription-router plugin handles `/v1/messages` (query strings such as `?beta=true` included) as well as `/v1/chat/completions` and `/v1/responses`. It maps the model names Claude Code sends to tiers:
-
-| Requested model | Tier |
-| --- | --- |
-| `haiku`, `claude-haiku-*` | `low` |
-| `sonnet`, `claude-sonnet-*` | `medium` |
-| `opus`, `claude-opus-*` | `high` |
-| `fable`, `claude-fable-*` | `super-high` |
-| `auto` | chosen from `X-Task-Kind` and the prompt, as for other clients |
-
-A context suffix in square brackets, such as `fable[1m]`, is ignored when matching. Extra names can be added with the plugin's `modelAliases` setting.
-
-The plugin can route tool requests to `oauth-tools-<tier>` when it recognizes Anthropic client auth, or to `tools-<tier>` otherwise. Ordinary tier aliases without tools can reach the text-only bridge. Unrecognized model names pass through unchanged.
+Claude Code sends its own subscription login. The `anthropic-oauth-*` models and the `claude-haiku-*`, `claude-sonnet-*`, `claude-opus-*` and `claude-fable-*` wildcard models are `provider: anthropic` models with no `apiKey`, so agentgateway forwards the client's own Claude OAuth token or API key to `api.anthropic.com`. The gateway keeps no Claude token of its own. The `oauth-tools-<tier>` tiers start at the matching `anthropic-oauth-*` model and fail over to Vertex AI and OpenRouter on 429 or 5xx.
 
 ### Claude Code setup
 
-Use [native CLI gateway setup](docs/native-cli-gateway.md) for Claude Code, OpenCode and Codex. Select `oauth-tools-medium` explicitly for Claude Code so even a request with no tools stays on the API path. The gateway tries the primary account, the secondary account, then configured API fallbacks. The subscription-router plugin replaces client authentication with the account tokens that the host token sync timer keeps current. The older `anthropic-oauth-*` passthrough models are outside this chain.
+Point Claude Code at the gateway and let it use its own login:
+
+```sh
+export ANTHROPIC_BASE_URL="http://127.0.0.1:18790"
+unset ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY
+claude
+```
+
+Do not set `ANTHROPIC_AUTH_TOKEN` to a placeholder: the passthrough models forward it to Anthropic, which answers 401, and a 401 is not retried. `agent-launcher` sets this environment for every claude launch. See [native CLI gateway setup](docs/native-cli-gateway.md) for Claude Code, OpenCode and Codex.
 
 To use the MCP hub from Claude Code:
 
@@ -1442,7 +1175,6 @@ Note: as configured here, neither the proxy nor the UI has any authentication of
 ## Running tests
 
 ```sh
-(cd plugins/subscription-router && cargo test && cargo clippy --all-targets -- -D warnings)
 node --test cli-openai-bridge/test/*.test.js
 node --test gemini-web/test/*.test.js
 node --test grok-web/test/*.test.js

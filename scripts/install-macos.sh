@@ -12,7 +12,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 agentgateway_bin="$HOME/.agentgateway/bin/agentgateway"
 env_file="$HOME/.config/agentgateway/env"
 agents_dir="$HOME/Library/LaunchAgents"
-labels="local.subscription-model-gateway.bridge local.subscription-model-gateway.agentgateway local.subscription-model-gateway.token-sync"
+labels="local.subscription-model-gateway.bridge local.subscription-model-gateway.agentgateway"
 domain="gui/$(id -u)"
 
 say() { echo "install-macos: $*"; }
@@ -87,7 +87,6 @@ fi
 
 for file in \
   "$root/cli-openai-bridge/src/server.js" \
-  "$root/scripts/sync-claude-oauth-tokens.mjs" \
   "$root/agentgateway/agentgateway.yaml" \
   "$root/agentgateway/agentgateway.no-openrouter.yaml" \
   "$root/agentgateway/costs-local-zero.json" \
@@ -146,14 +145,23 @@ for label in $(printf '%s\n' "$legacy_labels" | sort -u); do
   fi
 done
 
-# Migration: the loopback claude-oauth-injector agent is retired. The subscription-router
-# plugin now adds the Claude OAuth tokens itself, from the file the token-sync agent writes.
+# Migration: the loopback claude-oauth-injector agent and the token-sync agent are retired.
+# Claude Code now sends its own subscription login through the gateway.
 retired_label="local.subscription-model-gateway.injector"
 if launchctl bootout "$domain/$retired_label" 2>/dev/null; then
   say "stopped the retired agent $retired_label"
 fi
 plist="$agents_dir/$retired_label.plist"
 if [ -f "$plist" ] && grep -q 'claude-oauth-injector/src/server\.js' "$plist"; then
+  rm -f "$plist"
+  say "removed the retired $plist"
+fi
+retired_label="local.subscription-model-gateway.token-sync"
+if launchctl bootout "$domain/$retired_label" 2>/dev/null; then
+  say "stopped the retired agent $retired_label"
+fi
+plist="$agents_dir/$retired_label.plist"
+if [ -f "$plist" ] && grep -q 'sync-claude-oauth-tokens\.mjs' "$plist"; then
   rm -f "$plist"
   say "removed the retired $plist"
 fi
@@ -206,4 +214,4 @@ for label in $labels; do
   say "started $label"
 done
 
-say "done. Logs: ~/Library/Logs/cli-openai-bridge.log, ~/Library/Logs/agentgateway-cli.log and ~/Library/Logs/claude-oauth-token-sync.log"
+say "done. Logs: ~/Library/Logs/cli-openai-bridge.log, ~/Library/Logs/agentgateway-cli.log"
