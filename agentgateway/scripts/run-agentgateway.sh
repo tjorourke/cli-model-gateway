@@ -181,6 +181,10 @@ remove_models_using() {
     code="${line%%#*}"
     if [[ "$code" =~ $name_re ]]; then
       name="${BASH_REMATCH[1]}"
+      # A diagnostic pin has exactly one target. Omit it with its provider.
+      case "$marker:$name" in
+        __VERTEX_CLAUDE_PROJECT__:pin-gcp|__VERTEX_GEMINI_PROJECT__:pin-gcp-gemini) uses=1 ;;
+      esac
       count=$((count + 1))
     fi
     if [ "$count" = 0 ]; then

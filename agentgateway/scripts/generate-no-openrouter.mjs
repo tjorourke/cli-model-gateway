@@ -58,6 +58,13 @@ export function generate(source) {
     out.push(lines[i]);
   }
 
+  // Only provider-specific aliases may disappear. Other empty tiers are errors.
+  const pruned = out.join('\n').split(/\n{2,}/).filter(block =>
+    !/^    - name: (?:pin-or|responses-[a-z-]+)$/m.test(block) || /^            - model: /m.test(block)
+  ).join('\n\n').trimEnd();
+  out.length = 0;
+  out.push(...pruned.split('\n'), '');
+
   // 3. Nothing outside a comment may still refer to OpenRouter or a removed model.
   for (const line of out) {
     const code = line.replace(/#.*$/, '');

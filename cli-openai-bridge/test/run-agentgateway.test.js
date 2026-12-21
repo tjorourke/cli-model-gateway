@@ -55,8 +55,10 @@ function renderVertex(text, { claude, gemini, region } = {}) {
       text = text.replaceAll(marker, () => project);
       continue;
     }
+    const pin = marker === '__VERTEX_CLAUDE_PROJECT__' ? 'pin-gcp' : 'pin-gcp-gemini';
     const removed = [];
     text = text.split('\n\n').filter((entry) => {
+      if (entry.startsWith(`    - name: ${pin}\n`)) return false;
       if (!entry.includes(marker)) return true;
       removed.push(/^ +- name: (\S+)$/m.exec(entry)[1]);
       return false;
@@ -321,7 +323,7 @@ describe('run-agentgateway.sh and Vertex AI', () => {
       assert.deepEqual(targetsIn(result.text, 'grok'), ['grok-web-expert', 'or-grok']);
       assert.deepEqual(targetsIn(result.text, 'super-high'), [...SUPER, ...OR_SUPER, 'grok-web-expert']);
       // Apart from the Vertex entries, nothing of the source is lost.
-      const kept = modelNames(readFileSync(FULL, 'utf8')).filter((name) => !VERTEX_MODELS.includes(name));
+      const kept = modelNames(readFileSync(FULL, 'utf8')).filter(name => ![...VERTEX_MODELS, 'pin-gcp', 'pin-gcp-gemini'].includes(name));
       assert.deepEqual(modelNames(result.text), kept);
     }
   });
@@ -552,7 +554,7 @@ describe('agentgateway configs', () => {
     }
     for (const name of LOCAL_MODELS) assert.match(text, new RegExp(`- name: ${name}$`, 'm'), name);
     for (const tier of ['super-high', 'high', 'medium', 'low', 'grok']) assert.match(text, new RegExp(`- name: ${tier}$`, 'm'), tier);
-    assert.equal(text.match(/- model: /g).length, 43, '25 base targets plus 18 tool/oauth-tool targets across Vertex and Anthropic OAuth');
+    assert.equal(text.match(/- model: /g).length, 51, '25 base targets plus 26 tool and pin targets');
     // grok-web stays: last in every tier, and the only target of the grok alias.
     assert.deepEqual(targets(NO_OPENROUTER, 'high'), ['gemini-carbon', 'claude-primary-opus', 'claude-secondary-opus', 'codex-astra', 'vertex-opus', 'grok-web-expert']);
     assert.deepEqual(targets(NO_OPENROUTER, 'medium'), ['gemini-neon', 'claude-primary-sonnet', 'claude-secondary-sonnet', 'codex-astra', 'vertex-sonnet', 'grok-web-expert']);
@@ -564,7 +566,11 @@ describe('agentgateway configs', () => {
     assert.deepEqual(priorities(NO_OPENROUTER, 'low'), [0, 1, 2, 3, 4, 5, 7]);
     // The full config still has them.
     assert.match(code(FULL), /provider: openrouter/);
-    assert.equal(code(FULL).match(/- model: /g).length, 59);
+    assert.equal(code(FULL).match(/- model: /g).length, 72);
+    assert.deepEqual(targets(FULL, 'pin-gcp'), ['vertex-sonnet']);
+    assert.deepEqual(targets(FULL, 'pin-gcp-gemini'), ['vertex-gemini-flash']);
+    assert.deepEqual(targets(FULL, 'pin-or'), ['or-medium']);
+    assert.doesNotMatch(text, /name: pin-or/);
   });
 
   test('full config: grok-web is the last target of every tier, and grok is a virtual model', () => {

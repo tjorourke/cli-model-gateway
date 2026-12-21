@@ -444,6 +444,108 @@ llm:
       params:
         model: claude-haiku-4-5
 
+    # --- Gateway-owned Claude accounts (native /v1/messages, tool-capable) -----
+    # claude-oauth-injector (loopback :18782, same host as the bridge) adds the OAuth
+    # token of the named profile from claude-profiles.json, so clients need no Claude
+    # login. It calls api.anthropic.com directly and never the bridge or this gateway,
+    # so these models cannot form a routing loop. It answers 503 (evicted, next
+    # priority) when a profile has no credentials or the bridge's usage gate is closed.
+    - name: gw-claude-primary-fable
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-fable-5-2
+        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-primary-opus
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-opus-5-5
+        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-primary-sonnet
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-sonnet-5-5
+        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-primary-haiku
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-haiku-4-5
+        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-secondary-fable
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-fable-5-2
+        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-secondary-opus
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-opus-5-5
+        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-secondary-sonnet
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-sonnet-5-5
+        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-secondary-haiku
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-haiku-4-5
+        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
     # --- Google Vertex AI (optional, after the subscriptions, before OpenRouter) ---
     # Claude on Vertex. Kept only when VERTEX_CLAUDE_PROJECT is set: otherwise
     # run-agentgateway.sh removes these three models and their failover targets.
@@ -596,46 +698,84 @@ llm:
             - model: grok-web-expert
               priority: 0
 
-    # Tool-capable tiers for clients with Anthropic OAuth / API-key passthrough
-    # (Claude Code). Burns flat-rate Claude subscription first, then Vertex,
-    # then OpenRouter, without ever touching the text-only CLI bridge.
+    # Select these aliases explicitly for Messages clients, including requests
+    # without tools. The plugin can also select them for tool-bearing requests.
+    # The injector replaces client auth. The priority order is primary,
+    # secondary, optional Vertex, then optional OpenRouter.
     - name: oauth-tools-super-high
       routing:
         failover:
           targets:
-            - model: anthropic-oauth-fable
+            - model: gw-claude-primary-fable
               priority: 0
-            - model: vertex-opus
+            - model: gw-claude-secondary-fable
               priority: 1
+            - model: vertex-opus
+              priority: 2
 
     - name: oauth-tools-high
       routing:
         failover:
           targets:
-            - model: anthropic-oauth-opus
+            - model: gw-claude-primary-opus
               priority: 0
-            - model: vertex-opus
+            - model: gw-claude-secondary-opus
               priority: 1
+            - model: vertex-opus
+              priority: 2
 
     - name: oauth-tools-medium
       routing:
         failover:
           targets:
-            - model: anthropic-oauth-sonnet
+            - model: gw-claude-primary-sonnet
               priority: 0
-            - model: vertex-sonnet
+            - model: gw-claude-secondary-sonnet
               priority: 1
+            - model: vertex-sonnet
+              priority: 2
 
     - name: oauth-tools-low
       routing:
         failover:
           targets:
-            - model: anthropic-oauth-haiku
+            - model: gw-claude-primary-haiku
               priority: 0
-            - model: vertex-haiku
+            - model: gw-claude-secondary-haiku
               priority: 1
-            - model: vertex-gemini-flash
+            - model: vertex-haiku
               priority: 2
+            - model: vertex-gemini-flash
+              priority: 3
+
+    # Diagnostic pins must fail if the selected backend is unavailable.
+    - name: pin-claude-primary
+      routing:
+        failover:
+          targets:
+            - model: gw-claude-primary-sonnet
+              priority: 0
+
+    - name: pin-claude-secondary
+      routing:
+        failover:
+          targets:
+            - model: gw-claude-secondary-sonnet
+              priority: 0
+
+    - name: pin-gcp
+      routing:
+        failover:
+          targets:
+            - model: vertex-sonnet
+              priority: 0
+
+    - name: pin-gcp-gemini
+      routing:
+        failover:
+          targets:
+            - model: vertex-gemini-flash
+              priority: 0
 
     # Tool-capable tiers for clients without Anthropic credentials (e.g. curl,
     # OpenCode, custom agents): Vertex AI first, OpenRouter second.

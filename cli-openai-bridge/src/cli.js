@@ -75,8 +75,12 @@ export function runCli({ bin, args, input, cwd, env, timeoutMs, idleTimeoutMs = 
     const base = { code: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false, overflow: false };
     let child;
     try {
-      // Without `env` the child inherits process.env, as it always has.
-      child = spawn(bin, args, { cwd, env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      // Never send a bridge child or usage poll back through a client gateway.
+      const directEnv = { ...(env ?? process.env) };
+      for (const key of ['ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'ANTHROPIC_CUSTOM_HEADERS']) {
+        delete directEnv[key];
+      }
+      child = spawn(bin, args, { cwd, env: directEnv, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
       resolve({ ...base, spawnError: error });
       return;

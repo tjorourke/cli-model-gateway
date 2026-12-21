@@ -9,6 +9,7 @@ The supplied config is for Solo Enterprise for agentgateway. I run the gateway i
 - [Setup guide for macOS](docs/setup.md)
 - [Routing Vertex AI through a corporate gateway](docs/vertex-corporate-gateway.md)
 - [agent-loop: one front door to claude, codex and opencode](docs/agent-loop.md)
+- [Native CLI gateway: claude, opencode and codex through one endpoint, with gateway-owned Claude accounts](docs/native-cli-gateway.md)
 - [Rendered native config example](agentgateway/agentgateway.rendered.example.yaml)
 - [Claude profiles example](claude-profiles.example.json)
 - [Agent skill for setting up the gateway](skills/setup-subscription-model-gateway/SKILL.md)
@@ -695,6 +696,104 @@ llm:
       params:
         model: claude-haiku-4-5
 
+    # Gateway-owned Claude accounts: claude-oauth-injector adds each profile's token.
+    # --- Gateway-owned Claude accounts (native /v1/messages, tool-capable) -----
+    - name: gw-claude-primary-fable
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-fable-5-2
+        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-primary-opus
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-opus-5-5
+        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-primary-sonnet
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-sonnet-5-5
+        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-primary-haiku
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-haiku-4-5
+        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-secondary-fable
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-fable-5-2
+        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-secondary-opus
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-opus-5-5
+        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-secondary-sonnet
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-sonnet-5-5
+        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
+    - name: gw-claude-secondary-haiku
+      visibility: internal
+      provider: anthropic
+      params:
+        model: claude-haiku-4-5
+        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      health:
+        unhealthyExpression: "response.code == 429 || response.code >= 500"
+        eviction:
+          duration: 900s
+          consecutiveFailures: 1
+
     # --- Google Vertex AI (optional, after the subscriptions, before OpenRouter) ---
     # Claude on Vertex, kept only when VERTEX_CLAUDE_PROJECT is set (see env.example).
     # auth.gcp.type accessToken uses Google Application Default Credentials.
@@ -942,56 +1041,98 @@ llm:
             - model: or-grok
               priority: 1
 
-    # Tool-capable tiers for clients with Anthropic OAuth / API-key passthrough
-    # (Claude Code). Burns flat-rate Claude subscription first, then Vertex,
-    # then OpenRouter, without ever touching the text-only CLI bridge.
+    # Gateway accounts first, followed by optional Vertex and OpenRouter.
+    # Explicit aliases keep even tool-free requests off the CLI bridge.
     - name: oauth-tools-super-high
       routing:
         failover:
           targets:
-            - model: anthropic-oauth-fable
+            - model: gw-claude-primary-fable
               priority: 0
-            - model: vertex-opus
+            - model: gw-claude-secondary-fable
               priority: 1
-            - model: or-super-high-fable
+            - model: vertex-opus
               priority: 2
-            - model: or-super-high-gemini
+            - model: or-super-high-fable
               priority: 3
+            - model: or-super-high-gemini
+              priority: 4
 
     - name: oauth-tools-high
       routing:
         failover:
           targets:
-            - model: anthropic-oauth-opus
+            - model: gw-claude-primary-opus
               priority: 0
-            - model: vertex-opus
+            - model: gw-claude-secondary-opus
               priority: 1
-            - model: or-high
+            - model: vertex-opus
               priority: 2
+            - model: or-high
+              priority: 3
 
     - name: oauth-tools-medium
       routing:
         failover:
           targets:
-            - model: anthropic-oauth-sonnet
+            - model: gw-claude-primary-sonnet
               priority: 0
-            - model: vertex-sonnet
+            - model: gw-claude-secondary-sonnet
               priority: 1
-            - model: or-medium
+            - model: vertex-sonnet
               priority: 2
+            - model: or-medium
+              priority: 3
 
     - name: oauth-tools-low
       routing:
         failover:
           targets:
-            - model: anthropic-oauth-haiku
+            - model: gw-claude-primary-haiku
               priority: 0
-            - model: vertex-haiku
+            - model: gw-claude-secondary-haiku
               priority: 1
-            - model: vertex-gemini-flash
+            - model: vertex-haiku
               priority: 2
-            - model: or-low
+            - model: vertex-gemini-flash
               priority: 3
+            - model: or-low
+              priority: 4
+
+    - name: pin-claude-primary
+      routing:
+        failover:
+          targets:
+            - model: gw-claude-primary-sonnet
+              priority: 0
+
+    - name: pin-claude-secondary
+      routing:
+        failover:
+          targets:
+            - model: gw-claude-secondary-sonnet
+              priority: 0
+
+    - name: pin-gcp
+      routing:
+        failover:
+          targets:
+            - model: vertex-sonnet
+              priority: 0
+
+    - name: pin-gcp-gemini
+      routing:
+        failover:
+          targets:
+            - model: vertex-gemini-flash
+              priority: 0
+
+    - name: pin-or
+      routing:
+        failover:
+          targets:
+            - model: or-medium
+              priority: 0
 
     # Tool-capable tiers for clients without Anthropic credentials (e.g. curl,
     # OpenCode, custom agents): Vertex AI first, OpenRouter second.
@@ -1042,6 +1183,35 @@ llm:
               priority: 2
             - model: gemini-hydrogen
               priority: 3
+
+    # Codex CLI and other Responses-only clients: request these names explicitly.
+    - name: responses-super-high
+      routing:
+        failover:
+          targets:
+            - model: or-super-high-fable
+              priority: 0
+
+    - name: responses-high
+      routing:
+        failover:
+          targets:
+            - model: or-high
+              priority: 0
+
+    - name: responses-medium
+      routing:
+        failover:
+          targets:
+            - model: or-medium
+              priority: 0
+
+    - name: responses-low
+      routing:
+        failover:
+          targets:
+            - model: or-low
+              priority: 0
 ```
 
 </details>
@@ -1058,29 +1228,15 @@ The subscription-router plugin handles `/v1/messages` (query strings such as `?b
 | `sonnet`, `claude-sonnet-*` | `medium` |
 | `opus`, `claude-opus-*` | `high` |
 | `fable`, `claude-fable-*` | `super-high` |
-| `auto`, or no known name | chosen from `X-Task-Kind` and the prompt, as for other clients |
+| `auto` | chosen from `X-Task-Kind` and the prompt, as for other clients |
 
 A context suffix in square brackets, such as `fable[1m]`, is ignored when matching. Extra names can be added with the plugin's `modelAliases` setting.
 
-Requests without tools use the normal tiers, so they can run on the subscription CLIs through the bridge. The bridge runs each CLI as a text-only completion and cannot return tool calls, so requests that carry at least one tool (and do not set `tool_choice` to `none`) go to separate tool tiers instead:
-
-- **Client sends Anthropic credentials.** When the request has an `Authorization: Bearer` token or an `x-api-key` value that starts with the Anthropic prefix, the plugin picks `oauth-tools-<tier>`. These tiers try `anthropic-oauth-*` first. Those models have no key of their own, so agentgateway passes the client's own Claude OAuth token or API key through to Anthropic, which keeps Claude Code on its subscription with native tool use and prompt caching. If that fails, the tier falls back to Vertex AI and then OpenRouter.
-- **No Anthropic credentials.** The plugin picks `tools-<tier>`, which tries Vertex AI and then OpenRouter. The last target of each of these tiers is a CLI model on the bridge, used only when the API backends fail.
+The plugin can route tool requests to `oauth-tools-<tier>` when it recognizes Anthropic client auth, or to `tools-<tier>` otherwise. Ordinary tier aliases without tools can reach the text-only bridge. Unrecognized model names pass through unchanged.
 
 ### Claude Code setup
 
-Point Claude Code at the gateway in `~/.claude/settings.json`. Use the Tailscale HTTPS address instead of loopback when Claude Code runs on another machine.
-
-```json
-{
-  "model": "sonnet",
-  "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18790"
-  }
-}
-```
-
-Leave `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL` and `ANTHROPIC_DEFAULT_FABLE_MODEL` unset. Claude Code then sends its own model names, the plugin maps them to tiers, and Claude Code's advisor tool stays available. Setting those variables to tier names such as `medium` also works for routing, but Claude Code turns off its advisor unless `CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL=1` is set. Use `/model` in a session to switch tiers: `haiku` for `low`, `sonnet` for `medium`, `opus` for `high` and `fable` for `super-high`.
+Use [native CLI gateway setup](docs/native-cli-gateway.md) for Claude Code, OpenCode and Codex. Select `oauth-tools-medium` explicitly for Claude Code so even a request with no tools stays on the API path. The gateway tries the primary account, the secondary account, then configured API fallbacks. The host injector replaces client authentication. The older `anthropic-oauth-*` passthrough models are outside this chain.
 
 To use the MCP hub from Claude Code:
 
