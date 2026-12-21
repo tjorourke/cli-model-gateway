@@ -1,0 +1,2895 @@
+#!/usr/bin/env python3
+"""agent-loop - multi-step agent CLI failover wrapper for claude / codex / opencode.
+
+Runs one prompt through a prioritised chain of coding CLIs and falls over to the
+next one on quota / rate limit / 429 / expired auth / missing binary / non-zero
+exit / timeout.
+
+Profiles (CLI-level order):
+  personal  claude -> codex -> opencode (gateway, default 127.0.0.1:18790)
+  work      claude -> opencode (gateway, default 127.0.0.1:18790) -> codex
+
+The claude slot expands to one slot per signed-in Claude config dir (~/.claude
+and every ~/.claude-*), most headroom first. The opencode step sends the request
+to a gateway tier, and the gateway decides which backend serves it. Depending on
+the gateway config, a tool-bearing request may be routed to a pay-per-token
+backend, and opencode always sends tool definitions.
+
+v2 adds:
+  --tier <name>      any tier agentgateway currently serves, discovered live and
+                     cached, with no hardcoded allowlist
+  --session/--resume/--sessions
+                     rolling session state so context carries across turns and
+                     across providers
+  -i / --interactive exec straight into the real TUI of the healthiest CLI
+  --advisor          3 stages: plan (super-high) -> implement (--tier) -> review
+                     (super-high), with PLAN.md + a stage journal in the worktree
+  --quiet            suppress progress chatter and the exit footer
+
+Daily-driver front door (everything below rewrites to the flags above):
+  agent-loop                   no prompt on a terminal -> interactive (-i)
+  agent-loop help|sessions|tiers
+  agent-loop resume [name] [prompt...]      (-r is short for --resume)
+  agent-loop advisor [prompt...]
+  agent-loop --help-all        every flag
+
+Stdlib only. Safe to re-run; writes nothing outside ~/.local/state/agent-loop.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+
+# ---- Optional per-machine settings file -------------------------------------
+# ~/.config/agent-loop/config.env (or AGENT_LOOP_CONFIG) holds KEY=VALUE lines.
+# It is read as data, never executed, and only fills in AGENT_LOOP_* and
+# OTEL_EXPORTER_OTLP_* variables the real environment has not set.
+CONFIG_ENV_PATH = os.path.join(HOME, ".config", "agent-loop", "config.env")
+_CONFIG_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def parse_config_env(text: str) -> tuple[dict, list[int]]:
+    """(values, malformed line numbers). Blank lines and # comments are ignored;
+    an optional `export ` prefix and matching quotes around the value are removed."""
+    values: dict[str, str] = {}
+    bad: list[int] = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[len("export"):].strip()
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not _CONFIG_KEY_RE.match(key):
+            bad.append(number)
+            continue
+        if value[:1] in ("'", '"'):
+            if len(value) < 2 or value[-1] != value[0]:
+                bad.append(number)
+                continue
+            value = value[1:-1]
+        values[key] = value
+    return values, bad
+
+
+def load_config_env(environ=None, path: str | None = None) -> dict:
+    """Apply the settings file to `environ` and return what was applied. Real
+    environment variables win, even when set to an empty string."""
+    environ = os.environ if environ is None else environ
+    path = path or environ.get("AGENT_LOOP_CONFIG") or CONFIG_ENV_PATH
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return {}
+    values, bad = parse_config_env(text)
+    for number in bad:
+        print(f"agent-loop: warning: {path}: line {number} is not KEY=VALUE, skipped", file=sys.stderr)
+    applied = {}
+    for key, value in values.items():
+        if not (key.startswith("AGENT_LOOP_") or key.startswith("OTEL_EXPORTER_OTLP_")):
+            continue
+        if key not in environ:
+            environ[key] = value
+            applied[key] = value
+    return applied
+
+
+load_config_env()
+
+STATE_DIR = os.path.join(HOME, ".local", "state", "agent-loop")
+RUNS_LOG = os.path.join(STATE_DIR, "runs.jsonl")
+# v2 state. Everything below is additive; v1 only ever wrote runs.jsonl.
+TIER_CACHE = os.path.join(STATE_DIR, "gateway-models.json")
+SESSIONS_DIR = os.path.join(STATE_DIR, "sessions")
+LAST_SESSION = os.path.join(STATE_DIR, "last-session")
+
+# agentgateway OpenAI-compatible proxy (/v1 is appended). The default is the
+# local gateway; point AGENT_LOOP_GATEWAY_URL at another host (for example a
+# Tailscale Serve URL) to use a remote one. No key is needed or stored here.
+GATEWAY_URL = os.environ.get(
+    "AGENT_LOOP_GATEWAY_URL", "http://127.0.0.1:18790"
+).rstrip("/")
+# agentgateway virtual model (tier) that opencode should request. The provider
+# name differs per machine, so when AGENT_LOOP_OPENCODE_MODEL is unset the
+# provider is sniffed from the local opencode install.
+OPENCODE_MODEL_ENV = os.environ.get("AGENT_LOOP_OPENCODE_MODEL")
+DEFAULT_OPENCODE_PROVIDER = "agentgateway"
+OPENCODE_PROVIDER_PREFERENCE = ["agentgateway"]
+OPENCODE_TIER = "medium"
+# Filled in by resolve_opencode_model(); the default keeps old behaviour.
+OPENCODE_MODEL = f"{DEFAULT_OPENCODE_PROVIDER}/{OPENCODE_TIER}"
+OPENCODE_MODEL_SOURCE = "default"
+OPENCODE_PROVIDER = DEFAULT_OPENCODE_PROVIDER
+OPENCODE_CONFIG_PATHS = [
+    os.path.join(HOME, ".config", "opencode", "opencode.json"),
+    os.path.join(HOME, ".config", "opencode", "opencode.jsonc"),
+]
+
+# Local agentgateway configs, first match wins, used when the gateway is
+# unreachable. AGENT_LOOP_GATEWAY_CONFIG points at a config file and goes first.
+GATEWAY_CONFIG_PATHS = [
+    *([os.environ["AGENT_LOOP_GATEWAY_CONFIG"]] if os.environ.get("AGENT_LOOP_GATEWAY_CONFIG") else []),
+    os.path.join(HOME, ".config", "agentgateway", "run", "container.yaml"),
+    os.path.join(HOME, ".config", "agentgateway", "run", "agentgateway.runtime.yaml"),
+]
+# Last-resort tiers if the gateway is down, no config is readable and no cache
+# exists. This is a fallback, never an allowlist: --tier accepts any name.
+FALLBACK_TIERS = ["super-high", "high", "medium", "low"]
+
+PROFILES = {
+    "personal": ["claude", "codex", "opencode"],
+    "work": ["claude", "opencode", "codex"],
+}
+
+# Claude config dirs are discovered at runtime: ~/.claude first, then every
+# ~/.claude-* directory sorted by name. ~/.claude keeps its account metadata in
+# ~/.claude.json; the others keep it in <dir>/.claude.json.
+ORG_TYPE_KINDS = {"claude_max": "personal", "claude_pro": "personal",
+                  "claude_team": "work", "claude_enterprise": "work"}
+# Optional Agentic Spend base URL for headroom ranking. Empty (the default)
+# disables it: no network call is made and local readings are used instead.
+# AGENT_LOOP_SPEND_URL is still read as an older alias.
+SPEND_URL = (
+    os.environ.get("AGENT_LOOP_AGENTIC_SPEND_URL", os.environ.get("AGENT_LOOP_SPEND_URL", "")) or ""
+).strip().rstrip("/")
+SPEND_TIMEOUT = 5.0
+LOCAL_USAGE_MAX_AGE = 7 * 86400
+FIVE_HOURS = 5 * 3600
+
+BIN_CANDIDATES = {
+    "opencode": ["/opt/homebrew/bin/opencode", "opencode"],
+    "claude": [
+        os.path.join(HOME, ".nvm/versions/node/v24.13.1/bin/claude"),
+        os.path.join(HOME, ".local/bin/claude"),
+        "claude",
+    ],
+    "codex": [os.path.join(HOME, ".local/bin/codex"), "codex"],
+}
+
+# Patterns that mean "this provider cannot serve the request, try the next one".
+# Applied to stderr always; the stdout list leaves out bare status codes so that
+# ordinary model output containing a number is not mistaken for an error.
+_FAILOVER_PHRASES = [
+    r"rate[ _-]?limit",
+    r"too many requests",
+    r"\bquota\b",
+    r"quota exceeded",
+    r"insufficient[_ ]quota",
+    r"usage limit",
+    r"usage cap",
+    r"limit reached",
+    r"credit balance",
+    r"\boverloaded\b",
+    r"(?:over|at|no) capacity",
+    r"auth(?:entication|orization)?[^\n]{0,40}(?:expired|invalid|failed|required)",
+    r"(?:token|session|credential)s?[^\n]{0,20}expired",
+    r"please run [^\n]{0,20}login",
+    r"not logged in",
+    r"invalid api key",
+    r"\bunauthorized\b",
+    r"\bforbidden\b",
+    r"model unavailable",
+    r"no such model",
+    r"service unavailable",
+    r"bad gateway",
+    r"upstream[^\n]{0,20}(?:error|unavailable)",
+    r"grok_relogin_required",
+]
+_FAILOVER_CODES = [r"\b(?:429|401|403|502|503|504)\b"]
+
+STDERR_RE = re.compile("|".join(_FAILOVER_PHRASES + _FAILOVER_CODES), re.I)
+STDOUT_RE = re.compile("|".join(_FAILOVER_PHRASES), re.I)
+
+# How much rolling handoff to keep, and how much to inject on a cross-provider
+# resume. Small enough that a handoff never dominates the next prompt.
+HANDOFF_MAX_CHARS = 24000
+HANDOFF_INJECT_CHARS = 8000
+HANDOFF_OUTPUT_CHARS = 2500
+
+
+def now_ms() -> int:
+    return int(time.monotonic() * 1000)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def note(msg: str, quiet: bool = False) -> None:
+    """Progress chatter on stderr. --quiet silences it; failures never use it."""
+    if not quiet:
+        print(msg, file=sys.stderr)
+
+
+def resolve_bin(provider: str) -> str | None:
+    # Test hook: AGENT_LOOP_BIN_<PROVIDER> points a provider at a stub CLI.
+    override = os.environ.get("AGENT_LOOP_BIN_" + provider.upper())
+    if override:
+        return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
+    for cand in BIN_CANDIDATES[provider]:
+        if os.path.sep in cand:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        else:
+            found = shutil.which(cand)
+            if found:
+                return found
+    return None
+
+
+def codex_supports_full_auto(codex_bin: str) -> bool:
+    """codex-cli dropped `exec --full-auto`; probe instead of guessing."""
+    try:
+        out = subprocess.run(
+            [codex_bin, "exec", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception:
+        return False
+    return "--full-auto" in (out.stdout + out.stderr)
+
+
+def strip_jsonc(text: str) -> str:
+    """Drop // and /* */ comments and trailing commas. String-aware, so a URL
+    inside a value keeps its slashes."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        out.append(ch)
+        i += 1
+    # trailing commas: ",}" / ",]" with any whitespace between
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def opencode_config() -> dict:
+    """The user's opencode config as a dict, or {}. Values are only ever read to
+    find provider and model *names*; no key or token is printed or logged."""
+    for path in OPENCODE_CONFIG_PATHS:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                data = json.loads(strip_jsonc(fh.read()))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def opencode_config_providers() -> set[str]:
+    """Provider names declared in the user's opencode config. Values are never
+    read, so no key or token can leak out of here."""
+    names: set[str] = set()
+    for path in OPENCODE_CONFIG_PATHS:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                data = json.loads(strip_jsonc(fh.read()))
+        except Exception:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("provider"), dict):
+            names.update(str(k) for k in data["provider"])
+    return names
+
+
+def opencode_known_models(provider: str) -> set[str]:
+    """Model (tier) names the local opencode config declares for one provider.
+    opencode refuses a model it has never heard of, so anything missing here has
+    to be declared on the fly via OPENCODE_CONFIG_CONTENT."""
+    prov = opencode_config().get("provider")
+    if not isinstance(prov, dict):
+        return set()
+    entry = prov.get(provider)
+    if not isinstance(entry, dict) or not isinstance(entry.get("models"), dict):
+        return set()
+    return {str(k) for k in entry["models"]}
+
+
+def opencode_cli_providers(binary: str | None, timeout: float = 45.0) -> set[str]:
+    """Provider names from `opencode models` (lines look like provider/model)."""
+    if not binary:
+        return set()
+    try:
+        out = subprocess.run(
+            [binary, "models"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+    except Exception:
+        return set()
+    if out.returncode != 0:
+        return set()
+    names: set[str] = set()
+    for line in out.stdout.splitlines():
+        line = line.strip()
+        if "/" in line and not line.startswith("/"):
+            names.add(line.split("/", 1)[0])
+    return names
+
+
+def resolve_opencode_model(opencode_bin: str | None, tier: str = OPENCODE_TIER) -> tuple[str, str]:
+    """(model, source). AGENT_LOOP_OPENCODE_MODEL wins; otherwise pick the first
+    preferred provider (agentgateway) this machine's opencode knows, then any
+    provider whose config models declare the tier."""
+    global OPENCODE_PROVIDER
+    if OPENCODE_MODEL_ENV:
+        OPENCODE_PROVIDER = OPENCODE_MODEL_ENV.split("/", 1)[0]
+        return OPENCODE_MODEL_ENV, "AGENT_LOOP_OPENCODE_MODEL"
+    providers = opencode_config_providers()
+    source = "opencode config"
+    if not any(p in providers for p in OPENCODE_PROVIDER_PREFERENCE):
+        cli = opencode_cli_providers(opencode_bin)
+        if cli:
+            providers = providers | cli
+            source = "opencode models"
+    for provider in OPENCODE_PROVIDER_PREFERENCE:
+        if provider in providers:
+            OPENCODE_PROVIDER = provider
+            return f"{provider}/{tier}", source
+    for provider in sorted(providers):
+        if tier in opencode_known_models(provider):
+            OPENCODE_PROVIDER = provider
+            return f"{provider}/{tier}", source
+    OPENCODE_PROVIDER = DEFAULT_OPENCODE_PROVIDER
+    return f"{DEFAULT_OPENCODE_PROVIDER}/{tier}", "default (no gateway provider found)"
+
+
+# --------------------------------------------------------------------------
+# Tier discovery
+# --------------------------------------------------------------------------
+
+def gateway_models(timeout: float = 10.0) -> tuple[bool, str, list[str]]:
+    """GET <gateway>/v1/models. (ok, detail, model ids)."""
+    url = f"{GATEWAY_URL}/v1/models"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False, f"HTTP {resp.status} from {url}", []
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        models = [str(m.get("id")) for m in data.get("data", []) if m.get("id")]
+        if not models:
+            return False, f"no models listed at {url}", []
+        return True, f"{len(models)} models at {url}", models
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code} from {url}", []
+    except Exception as exc:  # URLError, ssl, timeout, json
+        return False, f"{type(exc).__name__}: {exc}", []
+
+
+def gateway_health(timeout: float = 10.0) -> tuple[bool, str]:
+    """Kept for compatibility with v1 callers: (ok, detail) only."""
+    ok, detail, _ = gateway_models(timeout)
+    return ok, detail
+
+
+def yaml_virtual_models(path: str) -> list[str]:
+    """Tier names from an agentgateway config without a YAML parser: the
+    `- name:` entries directly under `llm.virtualModels`. Only names are read."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except Exception:
+        return []
+    m = re.search(r"^(\s*)virtualModels:\s*$", text, re.M)
+    if not m:
+        return []
+    indent = len(m.group(1))
+    names: list[str] = []
+    for line in text[m.end():].splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        lead = len(line) - len(line.lstrip())
+        item = re.match(r"-\s+name:\s*(\S+)", line.strip())
+        if item and lead > indent:
+            names.append(item.group(1).strip("'\""))
+            continue
+        # Any non-comment line at or left of virtualModels' own indent ends the block.
+        if lead <= indent and not line.lstrip().startswith("-"):
+            break
+    return names
+
+
+def read_tier_cache() -> dict:
+    try:
+        with open(TIER_CACHE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("tiers"), list):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def write_tier_cache(tiers: list[str], source: str) -> None:
+    """Cache discovered tiers so offline runs still know them."""
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = TIER_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "fetched_at": utc_now(),
+                    "host": socket.gethostname(),
+                    "gateway_url": GATEWAY_URL,
+                    "source": source,
+                    "tiers": tiers,
+                },
+                fh,
+                indent=1,
+            )
+            fh.write("\n")
+        os.replace(tmp, TIER_CACHE)
+    except Exception as exc:  # caching is best-effort
+        print(f"agent-loop: warning: could not write {TIER_CACHE}: {exc}", file=sys.stderr)
+
+
+def discover_tiers(live_models: list[str] | None) -> tuple[list[str], str]:
+    """(tiers, source). Live gateway first, then the rendered local config, then
+    the cache, then a built-in fallback. Never an allowlist: --tier takes any
+    name, and this list only drives defaults, --dry-run and the warning."""
+    env = os.environ.get("AGENT_LOOP_TIERS")
+    if env:
+        tiers = [t.strip() for t in env.split(",") if t.strip()]
+        if tiers:
+            return tiers, "AGENT_LOOP_TIERS"
+
+    if live_models:
+        write_tier_cache(live_models, f"live {GATEWAY_URL}/v1/models")
+        return live_models, f"live {GATEWAY_URL}/v1/models"
+
+    for path in GATEWAY_CONFIG_PATHS:
+        names = yaml_virtual_models(path)
+        if names:
+            write_tier_cache(names, f"config {path}")
+            return names, f"config {path}"
+
+    cached = read_tier_cache()
+    if cached.get("tiers"):
+        return [str(t) for t in cached["tiers"]], (
+            f"cache {TIER_CACHE} ({cached.get('fetched_at', 'unknown time')})"
+        )
+
+    return list(FALLBACK_TIERS), "built-in fallback (gateway, config and cache all unavailable)"
+
+
+# Tier-name families, matched by suffix so that derived tiers the gateway may
+# grow (tools-high, oauth-tools-low, anything-medium) inherit the right mapping.
+_TIER_FAMILIES = [
+    ("super-high", "super-high"),
+    ("superhigh", "super-high"),
+    ("high", "high"),
+    ("medium", "medium"),
+    ("low", "low"),
+]
+
+
+def tier_family(tier: str) -> str:
+    """'tools-super-high' -> 'super-high', 'foobar' -> 'unknown'. Longest match
+    wins, so 'super-high' never collapses to 'high'."""
+    t = tier.strip().lower()
+    for suffix, family in _TIER_FAMILIES:
+        if t == suffix or t.endswith("-" + suffix) or t.endswith("_" + suffix):
+            return family
+    for suffix, family in _TIER_FAMILIES:
+        if suffix in t:
+            return family
+    return "unknown"
+
+
+def highest_tier(tiers: list[str]) -> str:
+    """The strongest plain tier the gateway offers, for --plan-tier's default."""
+    plain = [t for t in tiers if tier_family(t) != "unknown" and "-" not in t.replace("super-high", "superhigh")]
+    for want in ("super-high", "high", "medium", "low"):
+        for t in plain:
+            if t.lower() == want:
+                return t
+    for want in ("super-high", "high", "medium", "low"):
+        for t in tiers:
+            if tier_family(t) == want:
+                return t
+    return tiers[0] if tiers else "super-high"
+
+
+def claude_model_for_tier(tier: str) -> str:
+    """Tier -> claude --model alias. An unknown custom tier gets sonnet."""
+    return {
+        "super-high": "opus",
+        "high": "sonnet",
+        "medium": "sonnet",
+        "low": "haiku",
+        "unknown": "sonnet",
+    }[tier_family(tier)]
+
+
+# Set by the interactive picker: a claude --model alias that replaces the
+# tier-to-model mapping for this run. None keeps the mapping.
+CLAUDE_MODEL_OVERRIDE: str | None = None
+
+
+def claude_model(tier: str) -> str:
+    """The --model value passed to claude: the picker's choice, else the tier mapping."""
+    return CLAUDE_MODEL_OVERRIDE or claude_model_for_tier(tier)
+
+
+def codex_effort_for_tier(tier: str) -> str:
+    """Tier -> codex model_reasoning_effort. Only values this codex build
+    accepts are used; an invalid one makes `codex exec` hard-fail."""
+    return {
+        "super-high": "high",
+        "high": "high",
+        "medium": "medium",
+        "low": "low",
+        "unknown": "medium",
+    }[tier_family(tier)]
+
+
+# --------------------------------------------------------------------------
+# Sessions
+# --------------------------------------------------------------------------
+
+def new_session_id() -> str:
+    return "al-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+
+
+def session_json(session_id: str) -> str:
+    return os.path.join(SESSIONS_DIR, f"{session_id}.json")
+
+
+def session_md(session_id: str) -> str:
+    return os.path.join(SESSIONS_DIR, f"{session_id}.md")
+
+
+def session_plan(session_id: str) -> str:
+    return os.path.join(SESSIONS_DIR, f"{session_id}.plan.md")
+
+
+def safe_session_id(raw: str) -> str:
+    """Session IDs become file names, so keep them to a tame character set."""
+    clean = re.sub(r"[^A-Za-z0-9._-]", "-", raw.strip())
+    return clean.strip("-.") or new_session_id()
+
+
+def load_session(session_id: str) -> dict:
+    try:
+        with open(session_json(session_id), encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_session(session_id: str, data: dict) -> None:
+    try:
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
+        tmp = session_json(session_id) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1)
+            fh.write("\n")
+        os.replace(tmp, session_json(session_id))
+        with open(LAST_SESSION, "w", encoding="utf-8") as fh:
+            fh.write(session_id + "\n")
+    except Exception as exc:
+        print(f"agent-loop: warning: could not save session {session_id}: {exc}", file=sys.stderr)
+
+
+def read_last_session() -> str | None:
+    try:
+        with open(LAST_SESSION, encoding="utf-8") as fh:
+            sid = fh.read().strip()
+        return sid or None
+    except Exception:
+        return None
+
+
+def native_id_for(provider: str, session_id: str, meta: dict) -> str | None:
+    """The provider's own session identifier for this agent-loop session.
+
+    claude and opencode let us choose it, so it is derived deterministically and
+    needs no bookkeeping. codex allocates its own UUID, so it is only known once
+    a codex run has happened and we have parsed it back out."""
+    recorded = (meta.get("native") or {}).get(provider)
+    if recorded:
+        return str(recorded)
+    if provider == "claude":
+        # claude --session-id wants a UUID; uuid5 keeps it stable per session.
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-loop/{session_id}"))
+    if provider == "opencode":
+        # opencode rejects anything not starting with "ses".
+        return "ses_" + re.sub(r"[^a-z0-9]", "", session_id.lower())
+    return None
+
+
+_CODEX_SESSION_RE = re.compile(r"session id:\s*([0-9a-fA-F-]{32,40})")
+
+
+def extract_codex_session(text: str) -> str | None:
+    m = _CODEX_SESSION_RE.search(text)
+    return m.group(1) if m else None
+
+
+def append_handoff(session_id: str, entry: str) -> None:
+    """Append to the rolling handoff and trim it from the front, keeping whole
+    turns, so it stays small enough to inject into another CLI's prompt."""
+    path = session_md(session_id)
+    try:
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
+        existing = ""
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                existing = fh.read()
+        if not existing:
+            existing = f"# agent-loop session {session_id}\n\nRolling handoff: recent prompts and outputs.\n"
+        text = existing + entry
+        if len(text) > HANDOFF_MAX_CHARS:
+            turns = text.split("\n## turn ")
+            head, turns = turns[0], turns[1:]
+            while turns and len("\n## turn ".join([head] + turns)) > HANDOFF_MAX_CHARS and len(turns) > 1:
+                turns.pop(0)
+            text = "\n## turn ".join([head] + turns)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except Exception as exc:
+        print(f"agent-loop: warning: could not update handoff for {session_id}: {exc}", file=sys.stderr)
+
+
+def read_handoff(session_id: str, limit: int = HANDOFF_INJECT_CHARS) -> str:
+    try:
+        with open(session_md(session_id), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except Exception:
+        return ""
+    return text[-limit:] if len(text) > limit else text
+
+
+def handoff_prompt(session_id: str, prompt: str, from_provider: str | None) -> str:
+    """Prefix a prompt with the rolling handoff, for when the provider changed
+    and the next CLI has no native history to resume."""
+    body = read_handoff(session_id)
+    if not body.strip():
+        return prompt
+    whose = f" (last handled by {from_provider})" if from_provider else ""
+    return (
+        f"You are continuing agent-loop session {session_id}{whose}. "
+        "The transcript below is the rolling handoff from the previous turns of "
+        "this same session; treat it as your own earlier context.\n"
+        f"Full handoff file: {session_md(session_id)}\n\n"
+        "<<<AGENT_LOOP_HANDOFF\n"
+        f"{body}\n"
+        "AGENT_LOOP_HANDOFF\n\n"
+        f"Current request:\n{prompt}"
+    )
+
+
+def list_sessions(limit: int = 20) -> int:
+    paths = sorted(
+        glob.glob(os.path.join(SESSIONS_DIR, "*.json")),
+        key=lambda p: os.path.getmtime(p),
+        reverse=True,
+    )
+    last = read_last_session()
+    if not paths:
+        print(f"no sessions yet (would live in {SESSIONS_DIR})")
+        return 0
+    print(f"{'':2}{'SESSION':<28} {'UPDATED':<21} {'PROVIDER':<9} {'TIER':<18} WORKDIR")
+    for path in paths[:limit]:
+        sid = os.path.basename(path)[:-5]
+        meta = load_session(sid)
+        mark = "*" if sid == last else " "
+        print(
+            f"{mark} {sid:<28} {str(meta.get('updated_at', '-')):<21} "
+            f"{str(meta.get('last_provider') or '-'):<9} {str(meta.get('tier') or '-'):<18} "
+            f"{meta.get('workdir', '-')}"
+        )
+    if len(paths) > limit:
+        print(f"  ... {len(paths) - limit} older (all in {SESSIONS_DIR})")
+    print(f"\n* = last session ({last})" if last else "")
+    print("\nResume (copy/paste):")
+    for path in paths[:5]:
+        print(f"  agent-loop resume {os.path.basename(path)[:-5]}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Claude profiles and headroom
+# --------------------------------------------------------------------------
+
+def _read_json(path: str) -> dict | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_ts(value) -> float | None:
+    """Epoch seconds from an epoch number (s or ms) or an ISO-8601 string."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    if isinstance(value, (int, float)):
+        return value / 1000 if value > 1e11 else float(value)
+    return None
+
+
+def _pct(value) -> float | None:
+    return None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
+
+
+def claude_account_kind(org_type: str | None, dirname: str) -> str:
+    """personal / work, from the account's organizationType. The directory name
+    is only a fallback, then "unknown"."""
+    if org_type in ORG_TYPE_KINDS:
+        return ORG_TYPE_KINDS[org_type]
+    return {".claude-personal": "personal", ".claude-work": "work"}.get(dirname, "unknown")
+
+
+def claude_dir_names() -> list[str]:
+    """~/.claude first, then every ~/.claude-* directory sorted by name."""
+    names = [".claude"]
+    try:
+        entries = sorted(os.listdir(HOME))
+    except OSError:
+        entries = []
+    names += [n for n in entries if n.startswith(".claude-") and os.path.isdir(os.path.join(HOME, n))]
+    return names
+
+
+def _profile_matches(p: dict, wanted: str) -> bool:
+    """A --claude-profile value matches a label, kind, or directory name/suffix."""
+    w = wanted.strip().lower()
+    base = os.path.basename(p["dir"]).lower()
+    suffix = base[len(".claude-"):] if base.startswith(".claude-") else ""
+    return w in {p["label"].lower(), p["kind"].lower(), base, base.lstrip("."), suffix}
+
+
+def discover_claude_profiles() -> list[dict]:
+    """Signed-in Claude config dirs, deduplicated by account (the first dir wins).
+    Only account metadata is read, never credentials."""
+    profiles: list[dict] = []
+    seen: set[str] = set()
+    for name in claude_dir_names():
+        d = os.path.join(HOME, name)
+        if not os.path.isdir(d):
+            continue
+        is_default = name == ".claude"
+        meta_path = os.path.join(HOME, ".claude.json") if is_default else os.path.join(d, ".claude.json")
+        acct = (_read_json(meta_path) or {}).get("oauthAccount")
+        uuid_ = acct.get("accountUuid") if isinstance(acct, dict) else None
+        if not uuid_ or not isinstance(uuid_, str) or uuid_ in seen:
+            continue
+        seen.add(uuid_)
+        kind = claude_account_kind(acct.get("organizationType"), name)
+        profiles.append({
+            "kind": kind, "dir": d, "uuid": uuid_,
+            # The default dir must not get CLAUDE_CONFIG_DIR=~/.claude (claude
+            # would then look for metadata in ~/.claude/.claude.json), so strip it.
+            "env": {"CLAUDE_CONFIG_DIR": None if is_default else d},
+        })
+    used: set[str] = set()
+    for p in profiles:  # slot labels must be unique
+        base = os.path.basename(p["dir"])
+        label = base[len(".claude-"):] if base.startswith(".claude-") else (
+            p["kind"] if p["kind"] != "unknown" else "default")
+        if label in used:
+            label = f"{label}:{base}"
+        n = 2
+        while label in used:
+            label, n = f"{label}{n}", n + 1
+        used.add(label)
+        p["label"] = label
+    return profiles
+
+
+def fetch_spend() -> dict | None:
+    """Agentic Spend /api/usage as a dict, or None when disabled or offline."""
+    if not SPEND_URL:
+        return None
+    try:
+        with urllib.request.urlopen(SPEND_URL + "/api/usage", timeout=SPEND_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _spend_window(win, now: float) -> float | None:
+    """Utilisation of one Agentic Spend window; a reset window counts as 0."""
+    if not isinstance(win, dict):
+        return None
+    if win.get("state") == "reset":
+        return 0.0
+    pct = _pct(win.get("percent"))
+    if pct is None:
+        return None
+    reset = _parse_ts(win.get("resetsAt"))
+    return 0.0 if reset is not None and reset <= now else pct
+
+
+def _local_window(data: dict, key: str, window_s: int, now: float, written: float) -> float | None:
+    """A cc-usage-live reading, ignored once its window has reset."""
+    pct = _pct(data.get(key + "Percent"))
+    if pct is None:
+        return None
+    reset = _parse_ts(data.get(key + "ResetsAt"))
+    if reset is not None and reset <= now:
+        return None
+    return None if now - written > window_s else pct
+
+
+def claude_usage(uuid_: str, spend: dict | None, now: float | None = None) -> dict:
+    """{five, seven, util, headroom, source} for one account. util is None when unknown."""
+    now = time.time() if now is None else now
+    five = seven = None
+    source = "offline" if spend is None else "no data"
+    entries = spend.get("maxUsage") if spend else None
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, dict) and e.get("accountUuid") == uuid_:
+            five = _spend_window(e.get("session"), now)
+            seven = _spend_window(e.get("week"), now)
+            break
+    if five is not None or seven is not None:
+        source = "agentic-spend"
+    else:
+        local = _read_json(os.path.join(HOME, ".claude", "cc-usage-live", f"{uuid_}.json")) or {}
+        written = _parse_ts(local.get("writtenAt"))
+        if written is not None and 0 <= now - written <= LOCAL_USAGE_MAX_AGE:
+            five = _local_window(local, "fiveHour", FIVE_HOURS, now, written)
+            seven = _local_window(local, "sevenDay", LOCAL_USAGE_MAX_AGE, now, written)
+            if five is not None or seven is not None:
+                source = "local cache"
+    known = [v for v in (five, seven) if v is not None]
+    util = max(known) if known else None
+    return {"five": five, "seven": seven, "util": util,
+            "headroom": None if util is None else max(0.0, 100.0 - util), "source": source}
+
+
+def rank_claude_profiles(profiles: list[dict], spend: dict | None, override: str | None = None) -> list[dict]:
+    """Most headroom first; unknown after known; ties keep discovery order."""
+    ranked = [dict(p, usage=claude_usage(p["uuid"], spend)) for p in profiles]
+    ranked.sort(key=lambda p: (p["usage"]["util"] is None, p["usage"]["util"] or 0.0))
+    if override:
+        ranked.sort(key=lambda p: not _profile_matches(p, override))  # stable: only moves matches up
+    return ranked
+
+
+def expand_claude_order(order: list[str], override: str | None = None) -> dict:
+    """Replace the single "claude" slot with one slot per ranked profile.
+    Returns {order, profiles (label -> profile), ranked, spend, note}."""
+    out = {"order": list(order), "profiles": {}, "ranked": [], "spend": None, "note": None}
+    if "claude" not in order:
+        return out
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        out["note"] = "CLAUDE_CONFIG_DIR is set in the environment; using it as is"
+        return out
+    found = discover_claude_profiles()
+    if not found:
+        out["note"] = "no signed-in claude profile dir found; plain claude"
+        return out
+    out["spend"] = fetch_spend()
+    if override and not any(_profile_matches(p, override) for p in found):
+        labels = ", ".join(p["label"] for p in found)
+        raise SystemExit(f"agent-loop: unknown Claude profile '{override}'; available: {labels}")
+    ranked = rank_claude_profiles(found, out["spend"], override)
+    out["ranked"] = ranked
+    out["profiles"] = {p["label"]: p for p in ranked}
+    slots = [f"claude[{p['label']}]" for p in ranked]
+    i = order.index("claude")
+    out["order"] = order[:i] + slots + order[i + 1:]
+    return out
+
+
+def claude_owns_session(meta: dict, profile_dir: str | None) -> bool:
+    """Does this claude profile hold the session's native thread? A claude session
+    id lives in one config dir. Metadata from before profile routing has no
+    claude_profile_dir; that session was made by plain claude, i.e. the default
+    ~/.claude. An unexpanded run (profile_dir None) never changes dirs, so it matches."""
+    if profile_dir is None:
+        return True
+    return (meta.get("claude_profile_dir") or os.path.join(HOME, ".claude")) == profile_dir
+
+
+def split_slot(slot: str) -> tuple[str, str | None]:
+    """"claude[work]" -> ("claude", "work"); "codex" -> ("codex", None)."""
+    if "[" in slot and slot.endswith("]"):
+        provider, label = slot[:-1].split("[", 1)
+        return provider, label
+    return slot, None
+
+
+def _short_path(path: str) -> str:
+    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + os.sep) else path
+
+
+def _fmt_pct(v: float | None) -> str:
+    return "-" if v is None else f"{v:.0f}%"
+
+
+def codex_usage(spend: dict | None) -> tuple[float | None, float | None] | None:
+    """(5h %, 7d %) from Agentic Spend codexLive, or None when it has no such block."""
+    codex = (spend or {}).get("codexLive")
+    if not isinstance(codex, dict):
+        return None
+    c5 = _pct((codex.get("primary") or {}).get("percent")) if isinstance(codex.get("primary"), dict) else None
+    c7 = _pct((codex.get("secondary") or {}).get("percent")) if isinstance(codex.get("secondary"), dict) else None
+    return c5, c7
+
+
+def print_claude_profiles(plan: dict) -> None:
+    print("claude profiles:")
+    if not plan["ranked"]:
+        print(f"  ({plan['note'] or 'none'})")
+        return
+    for p in plan["ranked"]:
+        u = p["usage"]
+        room = "unknown" if u["headroom"] is None else f"{u['headroom']:.0f}%"
+        print(f"  {p['label']:<14} {_short_path(p['dir']):<24} {p['kind']:<8} {p['uuid'][:8]}  "
+              f"5h {_fmt_pct(u['five']):<4} 7d {_fmt_pct(u['seven']):<4} headroom {room:<8} [{u['source']}]")
+    if plan["note"]:
+        print(f"  note: {plan['note']}")
+    codex = codex_usage(plan["spend"])
+    if codex:
+        print(f"  codex usage (informational): 5h {_fmt_pct(codex[0])}  7d {_fmt_pct(codex[1])}")
+
+
+# --------------------------------------------------------------------------
+# Provider invocation
+# --------------------------------------------------------------------------
+
+def opencode_env_overlay(model: str, tier: str) -> dict:
+    """OPENCODE_CONFIG_CONTENT declaring the tier as a model on the gateway
+    provider, merged over the user's own config at runtime.
+
+    opencode hard-fails with "Model unavailable" on any model its config does
+    not declare, so a freshly discovered or renamed gateway tier would be
+    unusable without this. Only names go in; no credential is read or written,
+    and the user's opencode.json is never touched."""
+    provider = model.split("/", 1)[0]
+    if tier in opencode_known_models(provider):
+        return {}
+    overlay = {
+        "provider": {
+            provider: {
+                "models": {tier: {"name": f"{provider} {tier} (declared by agent-loop)"}}
+            }
+        }
+    }
+    return {"OPENCODE_CONFIG_CONTENT": json.dumps(overlay, separators=(",", ":"))}
+
+
+_OPENCODE_RUN_HELP: dict[str, str] = {}
+
+
+def opencode_run_help(binary: str) -> str:
+    """Return the opencode run help text (stdout + stderr), cached per binary."""
+    if binary not in _OPENCODE_RUN_HELP:
+        try:
+            proc = subprocess.run(
+                [binary, "run", "--help"], capture_output=True, text=True, timeout=30
+            )
+            _OPENCODE_RUN_HELP[binary] = (proc.stdout or "") + (proc.stderr or "")
+        except Exception:
+            # Unknown: assume the current v2 flags, which is the old behaviour.
+            _OPENCODE_RUN_HELP[binary] = "--standalone --archived"
+    return _OPENCODE_RUN_HELP[binary]
+
+
+def build_argv(
+    provider: str,
+    binary: str,
+    prompt: str,
+    codex_full_auto: bool,
+    tier: str = OPENCODE_TIER,
+    native_id: str | None = None,
+    resume_native: bool = False,
+) -> list[str]:
+    if provider == "opencode":
+        # --standalone: private server, so the user config is read fresh rather
+        #   than whatever the background service started with.
+        # --auto: approve tool permissions that are not explicitly denied.
+        # --archived: keep scripted runs out of the interactive session list.
+        # --session: opencode creates the session if it does not exist yet, so
+        #   the same flag both starts and resumes.
+        # opencode 1.x (for example 1.19) has no
+        # --standalone or --archived, and its --session only continues an
+        # existing session ("Session not found" otherwise). Probe the help
+        # once and only pass the flags this build supports; on 1.x a resume
+        # falls back to the rolling handoff instead of a native thread.
+        run_help = opencode_run_help(binary)
+        argv = [binary, "run"]
+        if "--standalone" in run_help:
+            argv.append("--standalone")
+        argv.append("--auto")
+        if "--archived" in run_help:
+            argv.append("--archived")
+        if native_id and "--standalone" in run_help:
+            argv += ["--session", native_id]
+        argv += ["--model", OPENCODE_MODEL, prompt]
+        return argv
+    if provider == "claude":
+        # No --advisor and no --settings here: the user's own cc-advisor shell
+        # function owns those, and agent-loop must not shadow it.
+        argv = [binary, "-p", "--permission-mode", "bypassPermissions"]
+        argv += ["--model", claude_model(tier)]
+        if native_id:
+            argv += (["--resume", native_id] if resume_native else ["--session-id", native_id])
+        argv.append(prompt)
+        return argv
+    if provider == "codex":
+        effort = ["-c", f"model_reasoning_effort={codex_effort_for_tier(tier)}"]
+        if resume_native and native_id:
+            # codex cannot be told a session id up front, so resume goes by the
+            # UUID parsed out of an earlier run's header. `codex exec resume`
+            # takes neither --sandbox nor --full-auto: it inherits the thread's
+            # sandbox, and only needs approvals turned off so it does not stop
+            # to ask a human it has no way of reaching.
+            return [
+                binary, "exec", "resume", native_id,
+                *effort,
+                "-c", 'approval_policy="never"',
+                "--skip-git-repo-check",
+                prompt,
+            ]
+        argv = [binary, "exec"]
+        if codex_full_auto:
+            argv.append("--full-auto")
+        else:
+            # This codex build has no --full-auto; workspace-write is the same
+            # policy and `codex exec` never prompts.
+            argv += ["--sandbox", "workspace-write"]
+        argv += effort
+        argv += ["--skip-git-repo-check", prompt]
+        return argv
+    raise ValueError(provider)
+
+
+def build_interactive_argv(
+    provider: str,
+    binary: str,
+    tier: str,
+    native_id: str | None,
+    resume_native: bool,
+) -> tuple[list[str], dict]:
+    """(argv, extra env) for the provider's real interactive TUI."""
+    if provider == "opencode":
+        # The opencode TUI takes no --model, so the tier is set as the config
+        # default through the same merged-config channel build_argv uses.
+        overlay = {
+            "provider": {
+                OPENCODE_PROVIDER: {
+                    "models": {tier: {"name": f"{OPENCODE_PROVIDER} {tier} (declared by agent-loop)"}}
+                }
+            },
+            "model": f"{OPENCODE_PROVIDER}/{tier}",
+        }
+        argv = [binary, "--auto"]
+        if native_id:
+            argv += ["--session", native_id]
+        return argv, {"OPENCODE_CONFIG_CONTENT": json.dumps(overlay, separators=(",", ":"))}
+    if provider == "claude":
+        argv = [binary, "--model", claude_model(tier)]
+        if native_id:
+            argv += (["--resume", native_id] if resume_native else ["--session-id", native_id])
+        return argv, {}
+    if provider == "codex":
+        argv = [binary]
+        if resume_native and native_id:
+            argv += ["resume", native_id]
+        argv += ["-c", f"model_reasoning_effort={codex_effort_for_tier(tier)}"]
+        return argv, {}
+    raise ValueError(provider)
+
+
+def run_provider(argv: list[str], workdir: str, timeout: int, extra_env: dict | None = None) -> dict:
+    """Run one CLI. Streams stderr live, buffers stdout for pass-through."""
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    started = now_ms()
+    env = dict(os.environ)
+    env.setdefault("AGENT_LOOP", "1")
+    if extra_env:
+        for key, value in extra_env.items():
+            if value is None:  # None means: strip this variable from the child
+                env.pop(key, None)
+            else:
+                env[key] = value
+
+    proc = subprocess.Popen(
+        argv,
+        cwd=workdir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        env=env,
+        start_new_session=True,
+    )
+
+    def pump(stream, sink, mirror):
+        try:
+            for line in iter(stream.readline, ""):
+                sink.append(line)
+                if mirror is not None:
+                    mirror.write(line)
+                    mirror.flush()
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    threads = [
+        threading.Thread(target=pump, args=(proc.stdout, out_chunks, None), daemon=True),
+        threading.Thread(target=pump, args=(proc.stderr, err_chunks, sys.stderr), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except Exception:
+            proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                proc.kill()
+            proc.wait()
+    for t in threads:
+        t.join(timeout=5)
+
+    return {
+        "stdout": "".join(out_chunks),
+        "stderr": "".join(err_chunks),
+        "exit_code": proc.returncode if proc.returncode is not None else -1,
+        "timed_out": timed_out,
+        "duration_ms": now_ms() - started,
+    }
+
+
+def classify(result: dict, timeout: int) -> tuple[bool, str]:
+    """(ok, reason). ok=False means fail over to the next provider."""
+    if result["timed_out"]:
+        return False, f"timeout after {timeout}s"
+    if result["exit_code"] != 0:
+        tail = (result["stderr"] or result["stdout"]).strip().splitlines()
+        hint = tail[-1][:160] if tail else ""
+        return False, f"exit code {result['exit_code']}" + (f": {hint}" if hint else "")
+    m = STDERR_RE.search(result["stderr"])
+    if m:
+        return False, f"error pattern in stderr: {m.group(0)[:80]!r}"
+    m = STDOUT_RE.search(result["stdout"])
+    if m:
+        return False, f"error pattern in stdout: {m.group(0)[:80]!r}"
+    if not result["stdout"].strip():
+        return False, "empty output"
+    return True, "ok"
+
+
+def log_run(record: dict) -> None:
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(RUNS_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except Exception as exc:  # never let logging break a run
+        print(f"agent-loop: warning: could not write {RUNS_LOG}: {exc}", file=sys.stderr)
+
+
+def read_prompt(args: argparse.Namespace) -> str:
+    if args.prompt is not None:
+        return args.prompt
+    if getattr(args, "prompt_positional", None):
+        return args.prompt_positional
+    if args.prompt_file is not None:
+        with open(args.prompt_file, encoding="utf-8") as fh:
+            return fh.read()
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return ""
+
+
+def print_footer(session_id: str, provider: str | None, tier: str, quiet: bool) -> None:
+    if quiet:
+        return
+    print("", file=sys.stderr)
+    print(f"Session: {session_id} (provider: {provider or 'none'}, tier: {tier})", file=sys.stderr)
+    print(f"Resume:      agent-loop resume {session_id}", file=sys.stderr)
+    print(f'Continue:    agent-loop --session {session_id} "<next prompt>"', file=sys.stderr)
+    print('Resume last: agent-loop --resume "<next prompt>"', file=sys.stderr)
+    print(f"Interactive: agent-loop -i --session {session_id}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# The chain
+# --------------------------------------------------------------------------
+
+def run_chain(
+    order: list[str],
+    bins: dict,
+    base_prompt: str,
+    *,
+    workdir: str,
+    timeout: int,
+    tier: str,
+    session_id: str,
+    meta: dict,
+    gw_ok: bool,
+    gw_detail: str,
+    codex_full_auto: bool,
+    resume: bool,
+    quiet: bool,
+    simulate_fail_first: bool = False,
+    label: str = "run",
+    base_env: dict | None = None,
+    claude_env: dict | None = None,
+    claude_profiles: dict | None = None,
+) -> tuple[str | None, list[dict], str]:
+    """Try each provider in turn. (provider_used, attempts, stdout)."""
+    attempts: list[dict] = []
+    simulate_pending = simulate_fail_first
+    last_provider = meta.get("last_provider")
+
+    for slot in order:
+        provider, profile_label = split_slot(slot)
+        cprof = (claude_profiles or {}).get(profile_label) if profile_label else None
+        # Which claude profile served the attempt (kind and dir only, never tokens).
+        prof_log = {"claude_profile": cprof["kind"], "claude_profile_dir": cprof["dir"]} if cprof else {}
+        profile_dir = cprof["dir"] if cprof else None
+        if simulate_pending:
+            simulate_pending = False
+            reason = "simulated failure (--simulate-fail-first)"
+            attempts.append({"provider": provider, "ok": False, "reason": reason, "duration_ms": 0, **prof_log})
+            print(f"agent-loop: {slot} FAILED OVER: {reason}", file=sys.stderr)
+            continue
+
+        binary = bins.get(provider)
+        if not binary:
+            reason = "CLI not installed"
+            attempts.append({"provider": provider, "ok": False, "reason": reason, "duration_ms": 0, **prof_log})
+            print(f"agent-loop: {slot} FAILED OVER: {reason}", file=sys.stderr)
+            continue
+
+        if provider == "opencode" and not gw_ok:
+            reason = f"agentgateway unavailable ({gw_detail})"
+            attempts.append({"provider": provider, "ok": False, "reason": reason, "duration_ms": 0})
+            print(f"agent-loop: {slot} FAILED OVER: {reason}", file=sys.stderr)
+            continue
+
+        native_id = native_id_for(provider, session_id, meta)
+        has_native = bool((meta.get("native") or {}).get(provider)) or (
+            provider in ("claude", "opencode") and provider in (meta.get("seen") or [])
+        )
+        # Native resume only works where this provider already holds the thread.
+        # Otherwise hand the rolling markdown over so context is not lost.
+        resume_native = bool(resume and has_native)
+        if provider == "claude" and resume_native and not claude_owns_session(meta, profile_dir):
+            # Another profile cannot resume it, and --session-id with the same uuid
+            # would fail there ("already in use"), so start a fresh claude session
+            # with no id; the rolling handoff carries the context.
+            resume_native = False
+            native_id = None
+        if (
+            provider == "opencode"
+            and resume_native
+            and "--standalone" not in opencode_run_help(binary)
+        ):
+            # opencode 1.x never got our session id, so it holds no native
+            # thread for this session; carry context via the rolling handoff.
+            resume_native = False
+        prompt = base_prompt
+        handoff_injected = False
+        if resume and not resume_native and os.path.isfile(session_md(session_id)):
+            prompt = handoff_prompt(session_id, base_prompt, last_provider)
+            handoff_injected = True
+            note(
+                f"agent-loop: injecting rolling handoff into {provider} "
+                f"(no native {provider} thread in session {session_id})",
+                quiet,
+            )
+
+        argv = build_argv(
+            provider, binary, prompt, codex_full_auto,
+            tier=tier, native_id=native_id, resume_native=resume_native,
+        )
+        extra_env = dict(base_env or {})
+        if provider == "opencode":
+            extra_env.update(opencode_env_overlay(OPENCODE_MODEL, tier))
+        elif provider == "claude":
+            extra_env.update(claude_env or {})
+            if cprof:
+                extra_env.update(cprof["env"])
+        model_name = {
+            "claude": claude_model(tier),
+            "codex": f"codex/effort-{codex_effort_for_tier(tier)}",
+            "opencode": OPENCODE_MODEL,
+        }[provider]
+        note(
+            f"agent-loop: trying {slot} ({binary}) [{label}] tier={tier}"
+            + (" resume=native" if resume_native else (" resume=handoff" if handoff_injected else "")),
+            quiet,
+        )
+        result = run_provider(argv, workdir, timeout, extra_env)
+        ok, reason = classify(result, timeout)
+
+        if provider == "codex":
+            found = extract_codex_session(result["stdout"] + result["stderr"])
+            if found:
+                meta.setdefault("native", {})["codex"] = found
+        if provider in ("claude", "opencode") and native_id:
+            meta.setdefault("native", {})[provider] = native_id
+        claude_fresh = provider == "claude" and not native_id  # not the session's own thread
+
+        attempts.append(
+            {
+                "provider": provider,
+                "ok": ok,
+                "reason": reason,
+                "exit_code": result["exit_code"],
+                "duration_ms": result["duration_ms"],
+                "model": model_name,
+                "tier": tier,
+                "resume_mode": "native" if resume_native else ("handoff" if handoff_injected else "new"),
+                **prof_log,
+            }
+        )
+        if ok:
+            seen = set(meta.get("seen") or [])
+            seen.add(provider)
+            meta["seen"] = sorted(seen)
+            if provider == "claude" and not claude_fresh:
+                meta["claude_profile_dir"] = profile_dir
+            note(
+                f"agent-loop: SUCCESS via {slot} "
+                f"(attempt {len(attempts)}/{len(order)}, {result['duration_ms']}ms)",
+                quiet,
+            )
+            return provider, attempts, result["stdout"]
+        print(f"agent-loop: {slot} FAILED OVER: {reason}", file=sys.stderr)
+
+    return None, attempts, ""
+
+
+HOUSE_RULES_NOTE = (
+    "House rules: the repository's CLAUDE.md (also visible as AGENTS.md) is binding. "
+    "British English, no em-dashes, no marketing filler, no placeholder or UNVERIFIED markers."
+)
+
+ADVISOR_PLAN_TEMPLATE = """You are Stage 1 (plan) of a three-stage agent-loop run: plan -> implement -> review.
+
+Produce a concise implementation plan for the request below. Do not change any
+files, do not run commands that modify state, and do not implement anything yet.
+
+{house_rules}
+
+Answer with a short numbered plan (at most ~12 steps), then a one-line
+"Verify:" entry saying how the result should be checked. Keep it under 400 words.
+
+Request:
+{prompt}
+"""
+
+ADVISOR_IMPL_TEMPLATE = """You are Stage 2 (implement and test) of a three-stage agent-loop run.
+
+A higher-tier model wrote the plan in PLAN.md (copied below). Follow it, adapting
+where it is plainly wrong, then carry out its verification step and report what you
+did and what the verification showed. Do not push, open pull requests or use any
+GitHub credential: this environment has none by design.
+
+{house_rules}
+
+<<<PLAN
+{plan}
+PLAN
+
+Request:
+{prompt}
+"""
+
+ADVISOR_REVIEW_TEMPLATE = """You are Stage 3 (code and house-rules review) of a three-stage agent-loop run.
+
+You are an independent reviewer. Do not trust the implementer's account. Inspect the
+real working tree yourself (git status, git diff, the files themselves) and compare it
+with PLAN.md and the request. Do not modify any file.
+
+Check: correctness against the request, tests actually run and passing, security
+(no credentials, no secrets, no push paths), and the house rules below.
+
+{house_rules}
+
+<<<PLAN
+{plan}
+PLAN
+
+Request:
+{prompt}
+
+Implementer's final report (unverified):
+{impl}
+
+End your answer with exactly one of these lines, on its own line:
+VERDICT: PASS
+VERDICT: BLOCKERS
+If BLOCKERS, list each as a line starting "- BLOCKER:" before the verdict line.
+"""
+
+ADVISOR_FIX_TEMPLATE = """You are the single auto-fix pass of a three-stage agent-loop run.
+
+An independent reviewer found the blockers below. Fix exactly those, re-run the
+relevant checks, and report what changed. Do not widen scope. Do not push or use
+any GitHub credential.
+
+{house_rules}
+
+<<<REVIEW
+{review}
+REVIEW
+
+Original request:
+{prompt}
+"""
+
+STAGES = ("plan", "implement", "review")
+JOURNAL_DIR = ".agent-loop"
+_STRENGTH_SUPER_HIGH = 3
+_GH_TOKEN_VARS = (
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+    "GITHUB_PAT", "GIT_ASKPASS", "SSH_AUTH_SOCK",
+)
+
+
+def provider_strength(provider: str | None, tier: str) -> int:
+    """How strong the thing that actually served a stage is, 0-3 (3 = super-high).
+
+    claude maps the tier to opus/sonnet/haiku. codex tops out at a reasoning
+    effort setting, not a super-high model, so it never counts as super-high.
+    opencode goes through the gateway, which serves the requested tier itself."""
+    if provider == "claude":
+        return {"opus": 3, "sonnet": 2, "haiku": 0}[claude_model_for_tier(tier)]
+    if provider == "codex":
+        return 2 if codex_effort_for_tier(tier) == "high" else 1
+    if provider == "opencode":
+        return {"super-high": 3, "high": 2, "medium": 1, "low": 0, "unknown": 1}[tier_family(tier)]
+    return 0
+
+
+def review_is_degraded(provider: str | None, tier: str) -> bool:
+    """True unless a super-high-strength model served the review stage."""
+    return provider is None or provider_strength(provider, tier) < _STRENGTH_SUPER_HIGH
+
+
+def parse_verdict(text: str) -> str:
+    """'pass', 'blockers' or 'unparseable'. Fail closed: anything unclear is not a pass."""
+    verdicts = re.findall(r"^\s*VERDICT:\s*(PASS|BLOCKERS)\b", text or "", re.I | re.M)
+    if not verdicts:
+        return "unparseable"
+    last = verdicts[-1].upper()
+    if last == "PASS" and re.search(r"^\s*[-*]\s*BLOCKER:", text, re.I | re.M):
+        return "blockers"  # a PASS that still lists blockers is contradictory
+    return "pass" if last == "PASS" else "blockers"
+
+
+def prompt_hash(prompt: str) -> str:
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+
+
+# ---- worktree: durable state, AGENTS.md parity, zero credentials -------------
+
+def _git_exclude(workdir: str, pattern: str) -> None:
+    """Keep an agent-loop artefact out of `git add -A` via the worktree's own exclude file."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", workdir, "rev-parse", "--git-path", "info/exclude"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if out.returncode != 0:
+            return
+        path = out.stdout.strip()
+        if not os.path.isabs(path):
+            path = os.path.join(workdir, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        existing = open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
+        if pattern not in existing.splitlines():
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(("" if existing.endswith("\n") or not existing else "\n") + pattern + "\n")
+    except Exception:
+        pass
+
+
+def ensure_cross_cli_rules(workdir: str) -> str:
+    """Codex and opencode read AGENTS.md, claude reads CLAUDE.md. Symlink whichever
+    is missing to the other so every CLI in the failover chain gets the same rules."""
+    claude_md = os.path.join(workdir, "CLAUDE.md")
+    agents_md = os.path.join(workdir, "AGENTS.md")
+    has_claude = os.path.isfile(claude_md)
+    has_agents = os.path.isfile(agents_md)
+    if has_claude and not (has_agents or os.path.islink(agents_md)):
+        os.symlink("CLAUDE.md", agents_md)
+        _git_exclude(workdir, "/AGENTS.md")
+        return "AGENTS.md -> CLAUDE.md"
+    if has_agents and not (has_claude or os.path.islink(claude_md)):
+        os.symlink("AGENTS.md", claude_md)
+        _git_exclude(workdir, "/CLAUDE.md")
+        return "CLAUDE.md -> AGENTS.md"
+    if has_claude and has_agents:
+        return "both present"
+    return "no house rules file found"
+
+
+def zero_cred_env() -> dict:
+    """Environment overlay with no GitHub or push credentials. None strips a variable.
+    The model CLIs keep their own login (HOME is untouched); only git and gh lose theirs."""
+    stub = os.path.join(STATE_DIR, "zero-cred")
+    os.makedirs(os.path.join(stub, "gh"), exist_ok=True)
+    gitconfig = os.path.join(stub, "gitconfig")
+    with open(gitconfig, "w", encoding="utf-8") as fh:
+        fh.write("[user]\n\tname = agent-loop builder\n\temail = builder@agent-loop.invalid\n"
+                 "[credential]\n\thelper =\n[core]\n\tsshCommand = /usr/bin/false\n")
+    env: dict = {name: None for name in _GH_TOKEN_VARS}
+    env.update({
+        "GIT_CONFIG_GLOBAL": gitconfig,
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/usr/bin/false",
+        "SSH_ASKPASS": "/usr/bin/false",
+        "GIT_SSH_COMMAND": "/usr/bin/false",
+        "GH_CONFIG_DIR": os.path.join(stub, "gh"),
+        "GH_PROMPT_DISABLED": "1",
+        "AGENT_LOOP_ZERO_CRED": "1",
+    })
+    return env
+
+
+def sanitize_worktree(workdir: str) -> list[str]:
+    """Make the worktree unable to push: every remote gets a dead push URL and no
+    credential helper. The only credentialed path to GitHub stays content-mcp's egress."""
+    done: list[str] = []
+    try:
+        remotes = subprocess.run(
+            ["git", "-C", workdir, "remote"], capture_output=True, text=True, timeout=15,
+        )
+        if remotes.returncode != 0:
+            return done
+        for name in remotes.stdout.split():
+            subprocess.run(
+                ["git", "-C", workdir, "remote", "set-url", "--push", name,
+                 "disabled://builder-has-no-push-credentials"],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            done.append(f"push disabled for remote {name}")
+        subprocess.run(["git", "-C", workdir, "config", "--local", "credential.helper", ""],
+                       capture_output=True, text=True, timeout=15, check=False)
+        done.append("credential.helper cleared")
+    except Exception as exc:
+        done.append(f"sanitize failed: {exc}")
+    return done
+
+
+def journal_path(workdir: str) -> str:
+    return os.path.join(workdir, JOURNAL_DIR, "journal.jsonl")
+
+
+def journal_write(workdir: str, record: dict) -> None:
+    try:
+        os.makedirs(os.path.join(workdir, JOURNAL_DIR), exist_ok=True)
+        _git_exclude(workdir, "/" + JOURNAL_DIR + "/")
+        _git_exclude(workdir, "/PLAN.md")
+        record = dict(record, ts=utc_now())
+        with open(journal_path(workdir), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except Exception as exc:
+        print(f"agent-loop: warning: journal write failed: {exc}", file=sys.stderr)
+
+
+def journal_done(workdir: str, session_id: str, phash: str) -> set[str]:
+    """Stages already finished for this exact session and prompt (mid-stage resume)."""
+    done: set[str] = set()
+    try:
+        with open(journal_path(workdir), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("session_id") == session_id and rec.get("prompt_hash") == phash:
+                    if rec.get("status") == "done":
+                        done.add(rec.get("stage", ""))
+    except OSError:
+        pass
+    return done
+
+
+def stage_out_path(workdir: str, name: str) -> str:
+    return os.path.join(workdir, JOURNAL_DIR, f"{name}.out.md")
+
+
+def write_text(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+# ---- OpenTelemetry (OTLP/HTTP JSON, stdlib only) -------------------------------
+
+_TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
+
+
+def discover_otlp_endpoint() -> str | None:
+    """OTLP/HTTP base URL from the environment, or None when none is set."""
+    for var in ("AGENT_LOOP_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT"):
+        val = os.environ.get(var)
+        if val:
+            return val.rstrip("/")
+    return None
+
+
+class Tracer:
+    """Collects spans for one advisor run and ships them in one OTLP request."""
+
+    def __init__(self, enabled: bool, quiet: bool = False):
+        parent = _TRACEPARENT_RE.match(os.environ.get("TRACEPARENT", "").strip().lower())
+        self.enabled = enabled
+        self.quiet = quiet
+        self.trace_id = parent.group(1) if parent else secrets.token_hex(16)
+        self.parent_span = parent.group(2) if parent else None
+        self.root_span = secrets.token_hex(8)
+        self.root_start = time.time_ns()
+        self.spans: list[dict] = []
+        self.endpoint = discover_otlp_endpoint() if enabled else None
+
+    @staticmethod
+    def _attrs(attrs: dict) -> list[dict]:
+        out = []
+        for key, val in attrs.items():
+            if val is None:
+                continue
+            if isinstance(val, bool):
+                out.append({"key": key, "value": {"boolValue": val}})
+            elif isinstance(val, int):
+                out.append({"key": key, "value": {"intValue": str(val)}})
+            else:
+                out.append({"key": key, "value": {"stringValue": str(val)}})
+        return out
+
+    def new_span_id(self) -> str:
+        return secrets.token_hex(8)
+
+    def traceparent(self, span_id: str) -> str:
+        return f"00-{self.trace_id}-{span_id}-01"
+
+    def add(self, name: str, span_id: str, start_ns: int, end_ns: int, attrs: dict,
+            parent: str | None = None, error: bool = False) -> None:
+        span = {
+            "traceId": self.trace_id, "spanId": span_id, "name": name, "kind": 1,
+            "startTimeUnixNano": str(start_ns), "endTimeUnixNano": str(end_ns),
+            "attributes": self._attrs(attrs),
+            "status": {"code": 2 if error else 1},
+        }
+        pid = parent or self.root_span
+        if pid:
+            span["parentSpanId"] = pid
+        self.spans.append(span)
+
+    def flush(self, root_attrs: dict, error: bool) -> tuple[bool, str]:
+        if not self.enabled:
+            return False, "tracing disabled"
+        root = {
+            "traceId": self.trace_id, "spanId": self.root_span, "name": "agent-loop.advisor", "kind": 1,
+            "startTimeUnixNano": str(self.root_start), "endTimeUnixNano": str(time.time_ns()),
+            "attributes": self._attrs(root_attrs), "status": {"code": 2 if error else 1},
+        }
+        if self.parent_span:
+            root["parentSpanId"] = self.parent_span
+        body = {"resourceSpans": [{
+            "resource": {"attributes": self._attrs({
+                "service.name": "agent-loop", "host.name": socket.gethostname()})},
+            "scopeSpans": [{"scope": {"name": "agent-loop", "version": "3"}, "spans": [root] + self.spans}],
+        }]}
+        if not self.endpoint:
+            return False, "no OTLP endpoint found (set AGENT_LOOP_OTLP_ENDPOINT)"
+        url = self.endpoint if self.endpoint.endswith("/v1/traces") else self.endpoint + "/v1/traces"
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode(), method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return 200 <= resp.status < 300, f"{url} -> HTTP {resp.status}"
+        except Exception as exc:
+            return False, f"{url} failed: {exc}"
+
+
+# ---- Optional plan preview webhook ---------------------------------------------
+
+def post_plan_preview(plan_text: str, session_id: str, plan_tier: str) -> tuple[bool, str]:
+    """Best effort: post the plan to AGENT_LOOP_NOTIFY_URL before Stage 2 starts.
+    Nothing is sent unless that variable is set; a refusal is reported, never fatal."""
+    url = os.environ.get("AGENT_LOOP_NOTIFY_URL", "").strip()
+    if not url:
+        return False, "AGENT_LOOP_NOTIFY_URL is not set"
+    payload = {
+        "source": "agent-loop", "status": "firing",
+        "title": f"Plan preview: session {session_id}",
+        "message": f"Stage 1 plan on {plan_tier}:\n{plan_text.strip()[:1800]}",
+        "agent": "agent-loop", "tool_name": "advisor-plan", "severity": "info",
+    }
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(), method="POST",
+        headers={"Content-Type": "application/json", "X-Agent-Loop-Caller": "agent-loop"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return 200 <= resp.status < 300, f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_advisor(
+    args: argparse.Namespace,
+    *,
+    prompt: str,
+    order: list[str],
+    bins: dict,
+    workdir: str,
+    session_id: str,
+    meta: dict,
+    continuing: bool,
+    tier: str,
+    plan_tier: str,
+    review_tier: str,
+    tier_source: str,
+    gw_ok: bool,
+    gw_detail: str,
+    codex_full_auto: bool,
+    wall_start: int,
+    claude_profiles: dict | None = None,
+) -> int:
+    """The 3-stage advisor loop: plan -> implement -> review (+ one optional auto-fix)."""
+    global OPENCODE_MODEL
+    quiet = args.quiet
+    phash = prompt_hash(prompt)
+    tracing = bool(args.otel or os.environ.get("TRACEPARENT") or os.environ.get("AGENT_LOOP_OTEL") == "1")
+    tracer = Tracer(tracing, quiet)
+    base_env: dict = {}
+    claude_env: dict = {}
+    zero_cred = bool(args.zero_cred or os.environ.get("AGENT_LOOP_ZERO_CRED") == "1")
+    if zero_cred:
+        base_env.update(zero_cred_env())
+        for line in sanitize_worktree(workdir):
+            note(f"agent-loop: zero-cred: {line}", quiet)
+    rules = ensure_cross_cli_rules(workdir)
+    note(f"agent-loop: house rules for every CLI: {rules}", quiet)
+    claude_env["CLAUDE_CODE_ENABLE_TELEMETRY"] = "1"
+    if tracing:
+        claude_env.update({"OTEL_TRACES_EXPORTER": "otlp", "OTEL_METRICS_EXPORTER": "none",
+                           "OTEL_LOGS_EXPORTER": "none", "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json",
+                           "OTEL_SERVICE_NAME": "claude-code"})
+        if tracer.endpoint:
+            claude_env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = tracer.endpoint + "/v1/traces"
+
+    done = journal_done(workdir, session_id, phash) if (args.resume is not None or args.session) else set()
+    stage_records: list[dict] = []
+    all_attempts: list[dict] = []
+    outputs: dict[str, str] = {}
+    state = {"continuing": continuing}
+
+    def run_stage(name: str, stage_prompt: str, stage_tier: str, sid: str, smeta: dict,
+                  resume: bool, simulate: bool = False) -> tuple[str | None, str]:
+        global OPENCODE_MODEL
+        span_id = tracer.new_span_id()
+        env = dict(base_env)
+        if tracing:
+            env["TRACEPARENT"] = tracer.traceparent(span_id)
+        journal_write(workdir, {"session_id": sid if name != "review" else session_id, "stage": name,
+                                "status": "started", "tier": stage_tier, "prompt_hash": phash})
+        backup = OPENCODE_MODEL
+        OPENCODE_MODEL, _ = resolve_opencode_model(bins.get("opencode"), stage_tier)
+        t0 = time.time_ns()
+        provider, attempts, out = run_chain(
+            order, bins, stage_prompt,
+            workdir=workdir, timeout=args.timeout, tier=stage_tier, session_id=sid,
+            meta=smeta, gw_ok=gw_ok, gw_detail=gw_detail, codex_full_auto=codex_full_auto,
+            resume=resume, quiet=quiet, simulate_fail_first=simulate,
+            label=f"advisor-{name}", base_env=env, claude_env=claude_env,
+            claude_profiles=claude_profiles,
+        )
+        OPENCODE_MODEL = backup
+        t1 = time.time_ns()
+        failovers = sum(1 for a in attempts if not a.get("ok"))
+        served = next((a for a in reversed(attempts) if a.get("ok")), attempts[-1] if attempts else {})
+        exit_code = 0 if provider else 1
+        rec = {
+            "stage": name, "provider": provider, "tier": stage_tier,
+            "model": served.get("model"), "failovers": failovers, "exit_code": exit_code,
+            "duration_ms": (t1 - t0) // 1_000_000, "span_id": span_id,
+        }
+        stage_records.append(rec)
+        all_attempts.extend(attempts)
+        tracer.add(f"agent-loop.{name}", span_id, t0, t1,
+                   {"stage": name, "cli": provider or "none", "model": rec["model"], "tier": stage_tier,
+                    "failovers": failovers, "exit_code": exit_code, "session": session_id},
+                   error=provider is None)
+        journal_write(workdir, {"session_id": sid if name != "review" else session_id, "stage": name,
+                                "status": "done" if provider else "failed", "tier": stage_tier,
+                                "provider": provider, "failovers": failovers, "prompt_hash": phash})
+        return provider, out
+
+    summary: dict = {
+        "session_id": session_id, "workdir": workdir, "prompt_hash": phash,
+        "plan_tier": plan_tier, "tier": tier, "review_tier": review_tier,
+        "house_rules": rules, "zero_cred": zero_cred, "trace_id": tracer.trace_id,
+        "stages": stage_records, "review_degraded": False, "review_verdict": None,
+        "autofix_ran": False, "status": "running",
+    }
+
+    def finish(status: str, code: int, stdout: str = "") -> int:
+        summary["status"] = status
+        summary["exit_code"] = code
+        summary["duration_ms"] = now_ms() - wall_start
+        ok, detail = tracer.flush(
+            {"session": session_id, "status": status, "exit_code": code, "tier": tier,
+             "plan_tier": plan_tier, "review_tier": review_tier,
+             "review_degraded": bool(summary["review_degraded"]),
+             "review_verdict": summary["review_verdict"]},
+            error=code != 0)
+        summary["trace_export"] = detail if tracing else "disabled"
+        if tracing:
+            note(f"agent-loop: trace {tracer.trace_id}: {detail}", quiet)
+        try:
+            write_text(os.path.join(workdir, JOURNAL_DIR, "summary.json"), json.dumps(summary, indent=1) + "\n")
+        except Exception:
+            pass
+        last = stage_records[-1] if stage_records else {}
+        meta.update({"updated_at": utc_now(), "tier": tier, "profile": args.profile, "order": order,
+                     "host": socket.gethostname(), "turns": int(meta.get("turns", 0)) + 1,
+                     "last_provider": last.get("provider") or meta.get("last_provider"),
+                     "advisor_status": status, "workdir": workdir})
+        save_session(session_id, meta)
+        append_handoff(
+            session_id,
+            f"\n## turn {utc_now()} - advisor status={status} review={summary['review_verdict']} "
+            f"degraded={summary['review_degraded']}\n\n### Prompt\n{prompt.strip()[:HANDOFF_OUTPUT_CHARS]}\n\n"
+            f"### Output\n{(stdout.strip() or '(no output)')[:HANDOFF_OUTPUT_CHARS]}\n",
+        )
+        log_run({
+            "ts": utc_now(), "host": socket.gethostname(), "caller": args.caller, "profile": args.profile,
+            "provider_used": last.get("provider"), "attempts": len(all_attempts), "exit_code": code,
+            "duration_ms": now_ms() - wall_start, "order": order, "workdir": workdir, "tier": tier,
+            "tier_source": tier_source, "session_id": session_id, "resumed": bool(args.resume is not None),
+            "advisor": True, "advisor_version": 3, "plan_tier": plan_tier, "review_tier": review_tier,
+            "plan_provider": next((s["provider"] for s in stage_records if s["stage"] == "plan"), None),
+            "review_provider": summary.get("review_provider"),
+            "review_verdict": summary["review_verdict"], "review_degraded": bool(summary["review_degraded"]),
+            "autofix_ran": summary["autofix_ran"], "status": status, "trace_id": tracer.trace_id,
+            "stages": [{k: v for k, v in s.items() if k != "span_id"} for s in stage_records],
+            "native_sessions": meta.get("native", {}), "attempt_detail": all_attempts,
+        })
+        print_footer(session_id, last.get("provider"), tier, quiet)
+        return code
+
+    # ---- Stage 1: plan ---------------------------------------------------------
+    plan_text = read_text(os.path.join(workdir, "PLAN.md")) if "plan" in done else ""
+    if "plan" in done and plan_text.strip():
+        note("agent-loop: advisor stage 1/3 - plan already done for this session, resuming from PLAN.md", quiet)
+        plan_body = plan_text
+    else:
+        note(f"agent-loop: advisor stage 1/3 - planning on tier {plan_tier}", quiet)
+        provider, plan_body = run_stage(
+            "plan", ADVISOR_PLAN_TEMPLATE.format(house_rules=HOUSE_RULES_NOTE, prompt=prompt),
+            plan_tier, session_id, meta, state["continuing"], simulate=args.simulate_fail_first)
+        if provider is None:
+            print("agent-loop: advisor planning stage failed on every provider", file=sys.stderr)
+            print("agent-loop: ALL PROVIDERS FAILED: "
+                  + "; ".join(f"{a['provider']}={a['reason']}" for a in all_attempts), file=sys.stderr)
+            return finish("plan_failed", 1)
+        header = (f"# Plan for session {session_id}\n\n- tier: {plan_tier}\n- provider: {provider}\n"
+                  f"- at: {utc_now()}\n\n")
+        write_text(os.path.join(workdir, "PLAN.md"), header + plan_body)
+        write_text(session_plan(session_id), header + plan_body)
+        meta["plan_file"] = os.path.join(workdir, "PLAN.md")
+        meta["plan_tier"] = plan_tier
+        append_handoff(session_id, f"\n## turn {utc_now()} - advisor plan (provider={provider}, tier={plan_tier})\n\n"
+                                   f"### Plan\n{plan_body[:HANDOFF_OUTPUT_CHARS]}\n")
+        note(f"agent-loop: plan saved to {os.path.join(workdir, 'PLAN.md')}", quiet)
+        if not quiet:
+            print("---- advisor plan ----", file=sys.stderr)
+            print(plan_body.strip(), file=sys.stderr)
+            print("---- end plan ----", file=sys.stderr)
+        state["continuing"] = True
+        meta["last_provider"] = provider
+        save_session(session_id, meta)
+
+    # ---- optional plan preview ---------------------------------------
+    if args.plan_preview or os.environ.get("PLAN_PREVIEW_SLACK") == "1":
+        posted, detail = post_plan_preview(plan_body, session_id, plan_tier)
+        summary["plan_preview"] = {"posted": posted, "detail": detail}
+        journal_write(workdir, {"session_id": session_id, "stage": "plan_preview",
+                                "status": "posted" if posted else "not_posted", "detail": detail,
+                                "prompt_hash": phash})
+        note(f"agent-loop: plan preview {'posted' if posted else 'NOT posted'} ({detail})", quiet)
+    if args.stop_after == "plan":
+        note("agent-loop: stopping after the plan stage (--stop-after plan)", quiet)
+        return finish("plan_ready", 0, plan_body)
+
+    # ---- Stage 2: implement & test ---------------------------------------------
+    impl_out = read_text(stage_out_path(workdir, "implement")) if "implement" in done else ""
+    if "implement" in done and impl_out.strip():
+        note("agent-loop: advisor stage 2/3 - implement already done for this session, skipping", quiet)
+    else:
+        note(f"agent-loop: advisor stage 2/3 - implementing on tier {tier}", quiet)
+        provider, impl_out = run_stage(
+            "implement",
+            ADVISOR_IMPL_TEMPLATE.format(house_rules=HOUSE_RULES_NOTE, plan=plan_body.strip(), prompt=prompt),
+            tier, session_id, meta, state["continuing"])
+        if provider is None:
+            print("agent-loop: ALL PROVIDERS FAILED: "
+                  + "; ".join(f"{a['provider']}={a['reason']}" for a in all_attempts), file=sys.stderr)
+            return finish("implement_failed", 1)
+        write_text(stage_out_path(workdir, "implement"), impl_out)
+        meta["last_provider"] = provider
+        save_session(session_id, meta)
+    if args.stop_after == "implement" or args.no_review:
+        return finish("implemented_unreviewed" if args.no_review else "implemented", 0, impl_out)
+
+    # ---- Stage 3: review (+ optional single auto-fix) --------------------------
+    def review_once(n: int) -> tuple[str | None, str, str]:
+        sid = f"{session_id}-review{n}"
+        rmeta = load_session(sid)
+        rmeta["parent_session"] = session_id
+        provider, text = run_stage(
+            "review",
+            ADVISOR_REVIEW_TEMPLATE.format(house_rules=HOUSE_RULES_NOTE, plan=plan_body.strip(),
+                                           prompt=prompt, impl=impl_out.strip()[:6000]),
+            review_tier, sid, rmeta, False)
+        rmeta.update({"updated_at": utc_now(), "workdir": workdir, "tier": review_tier,
+                      "mode": "advisor-review"})
+        save_session(sid, rmeta)
+        return provider, text, parse_verdict(text) if provider else "unavailable"
+
+    note(f"agent-loop: advisor stage 3/3 - reviewing on tier {review_tier}", quiet)
+    rv_provider, rv_text, verdict = review_once(1)
+    if rv_provider:
+        write_text(os.path.join(workdir, JOURNAL_DIR, "REVIEW.md"), rv_text)
+    if verdict in ("blockers", "unparseable") and rv_provider and not args.no_autofix:
+        note(f"agent-loop: review verdict {verdict}; running the single auto-fix pass on tier {tier}", quiet)
+        fix_provider, fix_out = run_stage(
+            "autofix",
+            ADVISOR_FIX_TEMPLATE.format(house_rules=HOUSE_RULES_NOTE, review=rv_text.strip()[:6000], prompt=prompt),
+            tier, session_id, meta, True)
+        summary["autofix_ran"] = True
+        if fix_provider:
+            impl_out = fix_out
+            write_text(stage_out_path(workdir, "autofix"), fix_out)
+            note(f"agent-loop: re-reviewing after auto-fix on tier {review_tier}", quiet)
+            rv_provider, rv_text, verdict = review_once(2)
+            if rv_provider:
+                write_text(os.path.join(workdir, JOURNAL_DIR, "REVIEW.md"), rv_text)
+        else:
+            print("agent-loop: auto-fix pass failed on every provider", file=sys.stderr)
+
+    review_tier_used = review_tier
+    degraded = review_is_degraded(rv_provider, review_tier_used)
+    summary.update({"review_verdict": verdict, "review_provider": rv_provider,
+                    "review_degraded": degraded})
+    if rv_provider is None:
+        print("agent-loop: REVIEW UNAVAILABLE: no provider could run Stage 3. The change is NOT reviewed "
+              "(review_degraded: true).", file=sys.stderr)
+    elif degraded:
+        print(f"agent-loop: WARNING review_degraded: true. Stage 3 was served by {rv_provider} "
+              f"({stage_records[-1]['model']}), below super-high strength. Do not treat this as a clean "
+              "super-high review.", file=sys.stderr)
+
+    if verdict == "pass":
+        sys.stdout.write(impl_out)
+        sys.stdout.flush()
+        return finish("reviewed_pass_degraded" if degraded else "reviewed_pass", 0, impl_out)
+    print(f"agent-loop: review verdict: {verdict}. Failing closed (exit 3); see {JOURNAL_DIR}/REVIEW.md", file=sys.stderr)
+    sys.stdout.write(impl_out)
+    sys.stdout.flush()
+    return finish(f"review_{verdict}", 3, impl_out)
+
+
+# --------------------------------------------------------------------------
+# Front door: cheat sheet, subcommands, tiers
+# --------------------------------------------------------------------------
+
+CHEAT_SHEET = """\
+agent-loop - one front door to claude / codex / opencode, with automatic failover
+
+Everyday
+  agent-loop                          open interactive mode (same as -i)
+  agent-loop "fix the failing test"   one-shot prompt, prints the answer
+  echo "summarise this" | agent-loop  prompt from stdin
+  agent-loop --workdir ~/code/app "add tests"
+
+Sessions
+  agent-loop sessions                 recent sessions, with resume commands
+  agent-loop resume                   continue the last session interactively
+  agent-loop resume al-20261220-1 "now add docs"   continue with a prompt
+  agent-loop -r                       short for --resume
+
+Tiers & Providers
+  agent-loop tiers                    gateway status, tiers, failover order (also: status, headroom)
+  agent-loop --tier high "review"     pick a tier (see: agent-loop tiers)
+  agent-loop --prefer codex "refactor"  try codex first
+  agent-loop --profile work "deploy"  work order: claude -> opencode -> codex
+  agent-loop --claude-profile work "x"  try the Claude profile "work" first (any label or ~/.claude-<suffix>; default: most headroom)
+  agent-loop -i --no-picker           interactive mode without the tier / client / model picker
+
+Advisor (3 stages: plan -> implement -> review)
+  agent-loop advisor "add auth"       plan on super-high, build on medium, review on super-high
+  agent-loop advisor --plan-tier high --tier low --review-tier high "rename x"
+  agent-loop advisor --no-autofix "x"  review only, no single auto-fix pass
+  agent-loop advisor --plan-preview "x"  post the plan to AGENT_LOOP_NOTIFY_URL before stage 2
+  agent-loop advisor --zero-cred "x"   no GitHub/push credentials inside the build
+  A degraded review (served below super-high) prints a warning and records
+  review_degraded: true in runs.jsonl and .agent-loop/summary.json. Exit 3 = review
+  found blockers, was unparseable, or could not run.
+
+More
+  agent-loop --dry-run "hello"        show the plan, run nothing
+  agent-loop --quiet "hello"          no progress lines or exit footer
+  agent-loop --help-all               every flag
+"""
+
+# Flags that consume the next argv token (needed to tell flag values from words).
+_VALUE_FLAGS = {
+    "--prompt", "--prompt-file", "--workdir", "--profile", "--prefer", "--timeout",
+    "--caller", "--tier", "--session", "--plan-tier", "--review-tier", "--stop-after",
+    "--claude-profile",
+}
+_SUBCOMMANDS = {"help", "sessions", "tiers", "status", "headroom", "resume", "advisor"}
+
+
+def _split_flags_words(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Separate argv tokens into (flag tokens incl. their values, bare words).
+    Everything after a literal `--` is a word."""
+    flags: list[str] = []
+    words: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            words += tokens[i + 1:]
+            break
+        if tok.startswith("-") and len(tok) > 1:
+            flags.append(tok)
+            if tok in _VALUE_FLAGS and i + 1 < len(tokens):
+                i += 1
+                flags.append(tokens[i])
+            i += 1
+            continue
+        words.append(tok)
+        i += 1
+    return flags, words
+
+
+def _has_flag(flags: list[str], name: str) -> bool:
+    return any(f == name or f.startswith(name + "=") for f in flags)
+
+
+def _session_exists(name: str) -> bool:
+    return os.path.isfile(session_json(safe_session_id(name)))
+
+
+def rewrite_argv(argv: list[str]) -> list[str]:
+    """Turn `agent-loop <subcommand> ...` into the equivalent flags before
+    argparse sees it. Only an exact first word is a subcommand, and when extra
+    words follow help/sessions/tiers the whole line stays an ordinary prompt, so
+    prompts that merely start with one of these words still work."""
+    if not argv or argv[0] not in _SUBCOMMANDS:
+        return argv
+    cmd, rest = argv[0], argv[1:]
+    flags, words = _split_flags_words(rest)
+
+    if cmd in ("help", "sessions", "tiers", "status", "headroom"):
+        if words:
+            return argv
+        return flags + {"help": ["-h"], "sessions": ["--sessions"], "tiers": ["--tiers"],
+                        "status": ["--tiers"], "headroom": ["--tiers"]}[cmd]
+
+    if cmd == "resume":
+        name = None
+        if words and _session_exists(words[0]):
+            name, words = words[0], words[1:]
+        elif len(words) > 1:
+            return argv  # "resume the server ..." is a prompt, not a subcommand
+        out = flags + ["--resume=" + (name or "")]
+        if words:
+            return out + ["--prompt=" + " ".join(words)]
+        if sys.stdin.isatty() and not _has_flag(flags, "--prompt") and not _has_flag(flags, "--prompt-file"):
+            out.append("-i")
+        return out
+
+    # advisor
+    out = flags + ["--advisor"]
+    if not _has_flag(flags, "--plan-tier"):
+        out += ["--plan-tier", "super-high"]
+    if not _has_flag(flags, "--review-tier"):
+        out += ["--review-tier", "super-high"]
+    if not _has_flag(flags, "--tier"):
+        out += ["--tier", "medium"]
+    if words:
+        out.append("--prompt=" + " ".join(words))
+    return out
+
+
+def provider_order(args: argparse.Namespace) -> list[str]:
+    order = list(PROFILES[args.profile])
+    if args.prefer:
+        order.remove(args.prefer)
+        order.insert(0, args.prefer)
+    return order
+
+
+def claude_override(args: argparse.Namespace) -> str | None:
+    """--claude-profile, else AGENT_LOOP_CLAUDE_PROFILE. Validated against the
+    discovered profiles in expand_claude_order."""
+    env = os.environ.get("AGENT_LOOP_CLAUDE_PROFILE", "").strip()
+    return (args.claude_profile or env or "").strip() or None
+
+
+def show_tiers(args: argparse.Namespace) -> int:
+    """Gateway status, tier source, tiers and failover order. Runs no prompt."""
+    base_order = provider_order(args)
+    plan = expand_claude_order(base_order, claude_override(args))
+    order = plan["order"]
+    gw_ok, gw_detail, live_models = gateway_models()
+    tiers, source = discover_tiers(live_models)
+    print(f"gateway:     {GATEWAY_URL} [{'UP' if gw_ok else 'DOWN'}]")
+    print(f"             {gw_detail}")
+    print(f"tier source: {source}")
+    print(f"tiers:       {', '.join(tiers)}")
+    print(f"default:     {OPENCODE_TIER}; advisor plans and reviews on {highest_tier(tiers)}")
+    print(f"failover:    {' -> '.join(order)}  (profile {args.profile})")
+    for p in base_order:
+        b = resolve_bin(p)
+        print(f"  {p:<9} {b if b else 'MISSING'}")
+    print_claude_profiles(plan)
+    return 0
+
+
+def run_interactive(argv: list[str], extra_env: dict, workdir: str, session_id: str, quiet: bool) -> int:
+    """Run the provider's TUI as a child so the resume footer can print after it
+    exits. The terminal's Ctrl-C reaches the child directly, so the parent
+    ignores it; TERM/HUP are forwarded."""
+    env = dict(os.environ)
+    env.setdefault("AGENT_LOOP", "1")
+    for key, value in extra_env.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    try:
+        child = subprocess.Popen(argv, cwd=workdir, env=env)
+    except OSError as exc:
+        print(f"agent-loop: could not start {argv[0]}: {exc}", file=sys.stderr)
+        return 127
+    old = {signal.SIGINT: signal.signal(signal.SIGINT, signal.SIG_IGN)}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        old[sig] = signal.signal(sig, lambda s, _f: child.send_signal(s))
+    try:
+        code = child.wait()
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+    if not quiet:
+        print("", file=sys.stderr)
+        print(f"Session: {session_id}", file=sys.stderr)
+        print(f"Resume:  agent-loop resume {session_id}", file=sys.stderr)
+    return code if code >= 0 else 128 - code
+
+
+def first_interactive_slot(order: list[str], bins: dict, gw_ok: bool, gw_detail: str) -> tuple:
+    """(provider, slot, skipped notes) for the first healthy slot in the order."""
+    skipped = []
+    for slot in order:
+        provider = split_slot(slot)[0]
+        if not bins.get(provider):
+            skipped.append(f"{slot}=not installed")
+            continue
+        if provider == "opencode" and not gw_ok:
+            skipped.append(f"opencode=gateway down ({gw_detail})")
+            continue
+        return provider, slot, skipped
+    return None, None, skipped
+
+
+# ---- Interactive picker ----------------------------------------------------
+PICKER_TIERS = ["medium", "low", "high", "super-high", "grok"]
+PICKER_MODELS = ["sonnet", "opus", "fable"]
+PICKER_CANCEL = object()
+
+
+def picker_wanted(args: argparse.Namespace, stdin_tty: bool, stdout_tty: bool) -> bool:
+    """The picker only appears for a person starting interactive mode with no
+    explicit choices; anything scripted or explicit skips it."""
+    if not (args.interactive and stdin_tty and stdout_tty):
+        return False
+    if getattr(args, "no_picker", False) or args.advisor or args.resume is not None:
+        return False
+    if args.tier or args.prefer or claude_override(args):
+        return False
+    return args.prompt is None and args.prompt_positional is None and args.prompt_file is None
+
+
+def picker_tier_options(tiers: list[str], known: bool = True) -> list[str]:
+    """medium first (the default), then low, high, super-high and grok. When the
+    gateway tier list is known only tiers it serves are offered, plus medium."""
+    return [t for t in PICKER_TIERS if t == "medium" or not known or t in tiers]
+
+
+def headroom_label(plan: dict, slot: str) -> str:
+    """'85% headroom' or 'headroom unknown' for one slot of the plan."""
+    provider, label = split_slot(slot)
+    prof = plan["profiles"].get(label or "")
+    room = prof["usage"]["headroom"] if prof else None
+    return "headroom unknown" if room is None else f"{room:.0f}% headroom"
+
+
+def picker_client_options(plan: dict, auto_slot: str | None, bins: dict | None = None) -> list[dict]:
+    """[{label, slot, provider, claude_profile}]. The first entry is Auto. Then
+    every discovered Claude profile, codex and opencode (gateway)."""
+    opts = []
+    if auto_slot:
+        opts.append({"label": f"Auto: {auto_slot} ({headroom_label(plan, auto_slot)})",
+                     "provider": split_slot(auto_slot)[0], "claude_profile": None, "auto": True})
+    else:
+        opts.append({"label": "Auto: no healthy client found", "provider": None,
+                     "claude_profile": None, "auto": True})
+    have = (lambda name: True) if bins is None else (lambda name: bool(bins.get(name)))
+    if have("claude"):
+        for prof in plan["ranked"]:
+            opts.append({"label": f"claude[{prof['label']}] ({headroom_label(plan, 'claude[' + prof['label'] + ']')})",
+                         "provider": "claude", "claude_profile": prof["label"]})
+    if have("codex"):
+        usage = codex_usage(plan["spend"])
+        extra = f" (5h {_fmt_pct(usage[0])}, 7d {_fmt_pct(usage[1])})" if usage else ""
+        opts.append({"label": "codex" + extra, "provider": "codex", "claude_profile": None})
+    if have("opencode"):
+        opts.append({"label": "opencode (gateway: Gemini, Grok or the selected tier)",
+                     "provider": "opencode", "claude_profile": None})
+    return opts
+
+
+def picker_model_options(tier: str) -> list[tuple[str, str | None]]:
+    """[(label, alias or None)]; None keeps the tier-to-model mapping."""
+    return [(f"tier default ({claude_model_for_tier(tier)})", None)] + [(m, m) for m in PICKER_MODELS]
+
+
+def read_key(read, ready=None) -> str:
+    """One logical key from `read()` (returns one char, '' at EOF): 'up', 'down',
+    'enter', a digit, 'cancel', or 'other'. `ready(timeout)` says whether more
+    bytes follow an Esc, so a bare Esc can be told from an arrow sequence."""
+    ch = read()
+    if ch == "" or ch in ("q", "Q", "\x03", "\x04"):
+        return "cancel"
+    if ch in ("\r", "\n"):
+        return "enter"
+    if ch.isdigit() and ch != "0":
+        return ch
+    if ch == "\x1b":
+        if ready is not None and not ready(0.05):
+            return "cancel"
+        nxt = read()
+        if nxt in ("[", "O"):
+            final = read()
+            return {"A": "up", "B": "down"}.get(final, "other")
+        return "cancel" if nxt == "" else "other"
+    if ch in ("k", "K"):
+        return "up"
+    if ch in ("j", "J"):
+        return "down"
+    return "other"
+
+
+def select_menu(title: str, labels: list[str], default: int, read, write, ready=None):
+    """Arrow keys move, Enter picks, 1-9 pick that entry at once, q / Esc /
+    Ctrl-C cancel. Returns the chosen index or PICKER_CANCEL."""
+    index = max(0, min(default, len(labels) - 1))
+
+    def draw(first: bool) -> None:
+        if not first:
+            write(f"\x1b[{len(labels)}A")
+        for i, text in enumerate(labels):
+            mark = ">" if i == index else " "
+            write(f"\r\x1b[2K {mark} {i + 1}. {text}\r\n" if i < 9 else f"\r\x1b[2K {mark}    {text}\r\n")
+
+    write(f"{title}  (arrows + Enter, or 1-9; q cancels)\r\n")
+    draw(True)
+    while True:
+        key = read_key(read, ready)
+        if key == "cancel":
+            return PICKER_CANCEL
+        if key == "enter":
+            return index
+        if key == "up":
+            index = (index - 1) % len(labels)
+        elif key == "down":
+            index = (index + 1) % len(labels)
+        elif key.isdigit() and int(key) <= min(len(labels), 9):
+            return int(key) - 1
+        else:
+            continue
+        draw(False)
+
+
+def run_picker(tiers: list[str], tiers_known: bool, plan: dict, order: list[str], bins: dict,
+               gw_ok: bool, gw_detail: str, read, write, ready=None):
+    """The three picker steps. Returns {tier, prefer, claude_profile, model,
+    summary} or PICKER_CANCEL."""
+    tier_opts = picker_tier_options(tiers, tiers_known)
+    t = select_menu("Tier", tier_opts, 0, read, write, ready)
+    if t is PICKER_CANCEL:
+        return PICKER_CANCEL
+    tier = tier_opts[t]
+    _, auto_slot, _ = first_interactive_slot(order, bins, gw_ok, gw_detail)
+    clients = picker_client_options(plan, auto_slot, bins)
+    c = select_menu("Client", [o["label"] for o in clients], 0, read, write, ready)
+    if c is PICKER_CANCEL:
+        return PICKER_CANCEL
+    client = clients[c]
+    out = {"tier": tier, "prefer": None, "claude_profile": None, "model": None}
+    if client.get("auto"):
+        pass
+    elif client["provider"] == "claude":
+        out["claude_profile"], out["prefer"] = client["claude_profile"], "claude"
+    else:
+        out["prefer"] = client["provider"]
+    model_label = "n/a"
+    if client["provider"] == "claude":
+        models = picker_model_options(tier)
+        m = select_menu("Model", [lbl for lbl, _ in models], 0, read, write, ready)
+        if m is PICKER_CANCEL:
+            return PICKER_CANCEL
+        out["model"] = models[m][1]
+        model_label = out["model"] or f"tier default ({claude_model_for_tier(tier)})"
+    client_name = client["label"].split(" (", 1)[0].replace("Auto: ", "auto ")
+    out["summary"] = f"agent-loop: tier {tier}, client {client_name}, model {model_label}"
+    return out
+
+
+def tty_picker(tiers, tiers_known, plan, order, bins, gw_ok, gw_detail):
+    """Run the picker on the real terminal. Returns the result, PICKER_CANCEL,
+    or None when the terminal cannot be put into key-by-key mode (skip it)."""
+    try:
+        import select
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+    except Exception:
+        return None
+
+    def read() -> str:
+        try:
+            data = os.read(fd, 1)
+        except OSError:
+            return ""
+        return data.decode("latin-1")
+
+    def ready(timeout: float) -> bool:
+        return bool(select.select([fd], [], [], timeout)[0])
+
+    def write(text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    try:
+        return run_picker(tiers, tiers_known, plan, order, bins, gw_ok, gw_detail, read, write, ready)
+    except KeyboardInterrupt:
+        return PICKER_CANCEL
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="agent-loop",
+        description="Run a prompt through a failover chain of coding CLIs.",
+        add_help=False,
+    )
+    ap.add_argument("-h", "--help", action="store_true", help="show the short cheat sheet and exit")
+    ap.add_argument("--help-all", action="store_true", help="show this full flag reference and exit")
+    ap.add_argument("--tiers", action="store_true", help="show gateway status, tiers and failover order, then exit")
+    ap.add_argument(
+        "prompt_positional",
+        nargs="?",
+        metavar="PROMPT",
+        help="prompt text (same as --prompt; --prompt wins if both are given)",
+    )
+    ap.add_argument("--prompt", help="prompt text")
+    ap.add_argument("--prompt-file", help="file holding the prompt")
+    ap.add_argument("--workdir", default=os.getcwd(), help="working directory for the CLI")
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="personal")
+    ap.add_argument("--prefer", choices=sorted(BIN_CANDIDATES), help="try this provider first")
+    ap.add_argument("--claude-profile", metavar="NAME",
+                    help="try this Claude account first (default: most headroom; env AGENT_LOOP_CLAUDE_PROFILE)")
+    ap.add_argument("--no-picker", action="store_true",
+                    help="interactive mode: skip the tier / client / model picker and launch directly")
+    ap.add_argument("--dry-run", action="store_true", help="show the resolved plan and exit")
+    ap.add_argument("--timeout", type=int, default=900, help="per-provider timeout in seconds")
+    ap.add_argument("--caller", default="unknown", help="bot name recorded in runs.jsonl")
+    ap.add_argument(
+        "--simulate-fail-first",
+        action="store_true",
+        help="treat the first provider as failed without running it (failover test)",
+    )
+    # --- v2 ---
+    ap.add_argument(
+        "--tier",
+        help="agentgateway tier to request (any tier the gateway serves; "
+        f"default {OPENCODE_TIER})",
+    )
+    ap.add_argument("--session", help="session ID to start or continue")
+    ap.add_argument(
+        "-r",
+        "--resume",
+        nargs="?",
+        const="",
+        metavar="SESSION",
+        help="resume a session (defaults to the last one) and carry its context over",
+    )
+    ap.add_argument("--sessions", action="store_true", help="list recent sessions and exit")
+    ap.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="exec into the healthiest CLI's own interactive TUI",
+    )
+    ap.add_argument(
+        "--advisor",
+        action="store_true",
+        help="3 stages in one session: plan on --plan-tier, implement on --tier, review on --review-tier",
+    )
+    ap.add_argument(
+        "--plan-tier",
+        help="tier for --advisor's planning stage (default: the highest gateway tier)",
+    )
+    ap.add_argument(
+        "--review-tier",
+        help="tier for --advisor's review stage (default: the highest gateway tier)",
+    )
+    ap.add_argument("--no-autofix", action="store_true",
+                    help="--advisor: skip the single auto-fix pass when review flags blockers")
+    ap.add_argument("--no-review", action="store_true", help="--advisor: stop after implement (no stage 3)")
+    ap.add_argument("--stop-after", choices=["plan", "implement"],
+                    help="--advisor: stop after this stage (resume later with --session)")
+    ap.add_argument("--plan-preview", action="store_true",
+                    help="--advisor: post the plan to AGENT_LOOP_NOTIFY_URL before stage 2 (or PLAN_PREVIEW_SLACK=1)")
+    ap.add_argument("--otel", action="store_true",
+                    help="--advisor: export one span per stage to Tempo (implied by TRACEPARENT)")
+    ap.add_argument("--zero-cred", action="store_true",
+                    help="--advisor: strip GitHub/push credentials from the CLIs' environment and the worktree")
+    ap.add_argument(
+        "--quiet",
+        action="store_true",
+        help="suppress progress lines and the exit footer (failures still print)",
+    )
+    ap.add_argument(
+        "--refresh-tiers",
+        action="store_true",
+        help="force a gateway tier re-discovery and update the cache",
+    )
+    args = ap.parse_args(rewrite_argv(sys.argv[1:]))
+    quiet = args.quiet
+
+    if args.help_all:
+        ap.print_help()
+        return 0
+    if args.help:
+        sys.stdout.write(CHEAT_SHEET)
+        return 0
+    if args.sessions:
+        return list_sessions()
+    if args.tiers:
+        return show_tiers(args)
+
+    # `agent-loop resume "<prompt>"` / `--resume "<prompt>"`: argparse hands the
+    # prompt to --resume as a session name. If it is not a known session and no
+    # other prompt was given, it was the prompt after all (resume the last one).
+    if (
+        args.resume
+        and not _session_exists(args.resume)
+        and args.prompt is None
+        and args.prompt_positional is None
+        and args.prompt_file is None
+    ):
+        args.prompt_positional, args.resume = args.resume, ""
+
+    # No prompt anywhere and a human at the keyboard: just open the TUI.
+    if (
+        not args.interactive
+        and not args.advisor
+        and not args.refresh_tiers
+        and args.prompt is None
+        and args.prompt_positional is None
+        and args.prompt_file is None
+        and sys.stdin.isatty()
+    ):
+        args.interactive = True
+
+    base_order = provider_order(args)
+    claude_plan = expand_claude_order(base_order, claude_override(args))
+    order = claude_plan["order"]
+    claude_profiles = claude_plan["profiles"]
+
+    workdir = os.path.abspath(os.path.expanduser(args.workdir))
+    if not os.path.isdir(workdir):
+        print(f"agent-loop: workdir not found: {workdir}", file=sys.stderr)
+        return 2
+
+    # Session resolution. --resume wins, then --session, then a fresh ID.
+    resume = args.resume is not None
+    if resume:
+        session_id = args.resume or args.session or read_last_session() or ""
+        if not session_id:
+            print(
+                "agent-loop: --resume given but no session recorded yet "
+                f"(nothing in {LAST_SESSION}); start one with --session",
+                file=sys.stderr,
+            )
+            return 2
+        session_id = safe_session_id(session_id)
+        if not os.path.isfile(session_json(session_id)):
+            print(f"agent-loop: unknown session {session_id} (see --sessions)", file=sys.stderr)
+            return 2
+    elif args.session:
+        session_id = safe_session_id(args.session)
+    else:
+        session_id = new_session_id()
+
+    meta = load_session(session_id)
+    # The footer advertises `--session <id> "<next prompt>"` as the way to
+    # continue, so an existing session continues natively even without --resume.
+    # Without this, claude would be handed --session-id for a UUID it already has.
+    continuing = resume or bool(meta)
+
+    bins = {p: resolve_bin(p) for p in base_order}
+    codex_full_auto = codex_supports_full_auto(bins["codex"]) if bins.get("codex") else False
+
+    gw_ok, gw_detail, live_models = gateway_models()
+    if args.refresh_tiers and not gw_ok:
+        print(f"agent-loop: warning: tier refresh could not reach the gateway ({gw_detail})", file=sys.stderr)
+    tiers, tier_source = discover_tiers(live_models)
+    if args.refresh_tiers:
+        # Every run already re-discovers and re-caches; the flag exists so the
+        # refresh can be done, and confirmed, without also sending a prompt.
+        print(f"agent-loop: tiers refreshed from {tier_source}", file=sys.stderr)
+        print(f"agent-loop: {len(tiers)} tiers cached in {TIER_CACHE}: {', '.join(tiers)}", file=sys.stderr)
+
+    # Interactive picker: tier, client, model. Skipped unless a person at a
+    # terminal started interactive mode with no explicit choices.
+    global CLAUDE_MODEL_OVERRIDE
+    if picker_wanted(args, sys.stdin.isatty(), sys.stdout.isatty()):
+        picked = tty_picker(tiers, not tier_source.startswith("built-in"), claude_plan, order,
+                            bins, gw_ok, gw_detail)
+        if picked is PICKER_CANCEL:
+            print("agent-loop: cancelled", file=sys.stderr)
+            return 130
+        if picked:
+            args.tier, args.prefer, args.claude_profile = picked["tier"], picked["prefer"], picked["claude_profile"]
+            CLAUDE_MODEL_OVERRIDE = picked["model"]
+            base_order = provider_order(args)
+            claude_plan = expand_claude_order(base_order, claude_override(args))
+            order, claude_profiles = claude_plan["order"], claude_plan["profiles"]
+            print(picked["summary"])
+
+    # Tier precedence: --tier, then the session's recorded tier on a resume,
+    # then the long-standing default.
+    tier = args.tier or (meta.get("tier") if resume else None) or OPENCODE_TIER
+    plan_tier = args.plan_tier or highest_tier(tiers)
+    review_tier = args.review_tier or highest_tier(tiers)
+    tier_known = tier in tiers
+    if not tier_known:
+        print(
+            f"agent-loop: warning: tier {tier!r} is not in the discovered tier list "
+            f"({', '.join(tiers)}); sending it anyway",
+            file=sys.stderr,
+        )
+
+    global OPENCODE_MODEL, OPENCODE_MODEL_SOURCE
+    OPENCODE_MODEL, OPENCODE_MODEL_SOURCE = resolve_opencode_model(bins.get("opencode"), tier)
+
+    # ---- interactive launcher -------------------------------------------
+    if args.interactive:
+        chosen, chosen_slot, skipped = first_interactive_slot(order, bins, gw_ok, gw_detail)
+        if not chosen:
+            print(f"agent-loop: no healthy interactive CLI: {'; '.join(skipped)}", file=sys.stderr)
+            return 1
+        native_id = native_id_for(chosen, session_id, meta)
+        cprof = claude_profiles.get(split_slot(chosen_slot)[1] or "")
+        has_native = bool((meta.get("native") or {}).get(chosen))
+        if chosen == "claude" and has_native and not claude_owns_session(meta, cprof["dir"] if cprof else None):
+            has_native, native_id = False, None  # lives in another profile dir: fresh session
+        argv, extra_env = build_interactive_argv(chosen, bins[chosen], tier, native_id, has_native)
+        if cprof:
+            extra_env.update(cprof["env"])
+        if args.dry_run:
+            print(f"interactive:  {chosen_slot} ({bins[chosen]})")
+            print(f"profile:      {args.profile} ({' -> '.join(order)})")
+            if skipped:
+                print(f"skipped:      {'; '.join(skipped)}")
+            print(f"session:      {session_id}" + ("" if resume or args.session else " (new)"))
+            print(f"native id:    {native_id or '-'}" + (" [resume]" if has_native else " [new]"))
+            print(f"tier:         {tier} (family {tier_family(tier)}, from {tier_source})")
+            print(f"workdir:      {workdir}")
+            print("exec:         " + " ".join(argv))
+            for k, v in extra_env.items():
+                print(f"env:          {k}={v}" if v is not None else f"env:          unset {k}")
+            return 0
+        meta.update(
+            {
+                "session_id": session_id,
+                "updated_at": utc_now(),
+                "created_at": meta.get("created_at", utc_now()),
+                "last_provider": chosen,
+                "tier": tier,
+                "workdir": workdir,
+                "mode": "interactive",
+            }
+        )
+        if chosen == "claude" and native_id:
+            meta["claude_profile_dir"] = cprof["dir"] if cprof else None
+        if native_id:
+            meta.setdefault("native", {})[chosen] = native_id
+        save_session(session_id, meta)
+        note(f"agent-loop: launching {chosen} interactive (session {session_id}, tier {tier})", quiet)
+        return run_interactive(argv, extra_env, workdir, session_id, quiet)
+
+    # ---- dry run ---------------------------------------------------------
+    if args.dry_run:
+        print(f"profile:      {args.profile}")
+        print(f"order:        {' -> '.join(order)}")
+        print_claude_profiles(claude_plan)
+        print(f"workdir:      {workdir}")
+        print(f"timeout:      {args.timeout}s per provider")
+        print(f"caller:       {args.caller}")
+        print(f"gateway:      {GATEWAY_URL} [{'UP' if gw_ok else 'DOWN'}] {gw_detail}")
+        print(f"tier source:  {tier_source}")
+        print(f"tiers:        {', '.join(tiers)}")
+        print(f"tier cache:   {TIER_CACHE}")
+        print(
+            f"tier:         {tier} (family {tier_family(tier)}"
+            + ("" if tier_known else "; NOT in discovered list")
+            + ")"
+        )
+        if args.advisor:
+            print(f"advisor:      3 stages: plan on {plan_tier} -> implement on {tier} -> review on {review_tier}")
+            print(f"              autofix={'off' if args.no_autofix else 'on (single pass)'} review={'off' if args.no_review else 'on'} stop-after={args.stop_after or '-'}")
+            print(f"              plan-preview={'on' if (args.plan_preview or os.environ.get('PLAN_PREVIEW_SLACK') == '1') else 'off'} otel={'on' if (args.otel or os.environ.get('TRACEPARENT')) else 'off'} zero-cred={'on' if (args.zero_cred or os.environ.get('AGENT_LOOP_ZERO_CRED') == '1') else 'off'}")
+            print(f"              state: {workdir}/PLAN.md and {workdir}/{JOURNAL_DIR}/journal.jsonl")
+            print(f"              review degrades (review_degraded: true) if served below super-high")
+        print(f"session:      {session_id}"
+              + (" (resume)" if resume else (" (continue)" if continuing else ("" if args.session else " (new)"))))
+        print(f"sessions dir: {SESSIONS_DIR}")
+        print(f"opencode model: {OPENCODE_MODEL} (from {OPENCODE_MODEL_SOURCE})")
+        print(f"runs log:     {RUNS_LOG}")
+        print("providers:")
+        for p in base_order:
+            b = bins[p]
+            status = b if b else "MISSING"
+            print(f"  {p:<9} {status}")
+            native_id = native_id_for(p, session_id, meta)
+            has_native = bool((meta.get("native") or {}).get(p))
+            if b:
+                argv = build_argv(
+                    p, b, "<PROMPT>", codex_full_auto,
+                    tier=tier, native_id=native_id, resume_native=bool(continuing and has_native),
+                )
+                print(f"    argv: {' '.join(argv)}")
+            if p == "claude":
+                print(f"    model: {claude_model(tier)} (tier {tier} -> {tier_family(tier)})")
+            if p == "codex":
+                print(f"    effort: {codex_effort_for_tier(tier)} (tier {tier} -> {tier_family(tier)})")
+            if p == "opencode":
+                print(
+                    f"    model: {OPENCODE_MODEL} (from {OPENCODE_MODEL_SOURCE}; "
+                    "skipped when the gateway is down)"
+                )
+                overlay = opencode_env_overlay(OPENCODE_MODEL, tier)
+                if overlay:
+                    print(f"    env:  OPENCODE_CONFIG_CONTENT={overlay['OPENCODE_CONFIG_CONTENT']}")
+                else:
+                    print("    env:  (tier already declared in opencode config)")
+            if continuing:
+                print(f"    resume: {'native ' + str(native_id) if has_native else 'rolling handoff markdown'}")
+        return 0
+
+    prompt = read_prompt(args)
+    if not prompt.strip():
+        print(
+            "agent-loop: no prompt (use PROMPT, --prompt, --prompt-file or stdin)",
+            file=sys.stderr,
+        )
+        return 2
+
+    wall_start = now_ms()
+    meta.setdefault("created_at", utc_now())
+    meta["session_id"] = session_id
+    meta["workdir"] = workdir
+
+    if args.advisor:
+        return run_advisor(
+            args, prompt=prompt, order=order, bins=bins, workdir=workdir, session_id=session_id,
+            meta=meta, continuing=continuing, tier=tier, plan_tier=plan_tier, review_tier=review_tier,
+            tier_source=tier_source, gw_ok=gw_ok, gw_detail=gw_detail, codex_full_auto=codex_full_auto,
+            wall_start=wall_start, claude_profiles=claude_profiles,
+        )
+
+    all_attempts: list[dict] = []
+    provider_used: str | None = None
+    exit_code = 1
+
+    provider_used, attempts, stdout = run_chain(
+        order, bins, prompt,
+        workdir=workdir, timeout=args.timeout, tier=tier, session_id=session_id,
+        meta=meta, gw_ok=gw_ok, gw_detail=gw_detail, codex_full_auto=codex_full_auto,
+        resume=continuing, quiet=quiet,
+        simulate_fail_first=args.simulate_fail_first,
+        label="run", claude_profiles=claude_profiles,
+    )
+    all_attempts += attempts
+
+    if provider_used is not None:
+        sys.stdout.write(stdout)
+        sys.stdout.flush()
+        exit_code = 0
+    else:
+        print(
+            "agent-loop: ALL PROVIDERS FAILED: "
+            + "; ".join(f"{a['provider']}={a['reason']}" for a in all_attempts),
+            file=sys.stderr,
+        )
+
+    # ---- persist session -------------------------------------------------
+    meta.update(
+        {
+            "updated_at": utc_now(),
+            "last_provider": provider_used or meta.get("last_provider"),
+            "tier": tier,
+            "profile": args.profile,
+            "order": order,
+            "host": socket.gethostname(),
+            "turns": int(meta.get("turns", 0)) + 1,
+        }
+    )
+    save_session(session_id, meta)
+    append_handoff(
+        session_id,
+        f"\n## turn {utc_now()} - provider={provider_used or 'none'} tier={tier}\n\n"
+        f"### Prompt\n{prompt.strip()[:HANDOFF_OUTPUT_CHARS]}\n\n"
+        f"### Output\n{(stdout.strip() or '(no output)')[:HANDOFF_OUTPUT_CHARS]}\n",
+    )
+
+    log_run(
+        {
+            "ts": utc_now(),
+            "host": socket.gethostname(),
+            "caller": args.caller,
+            "profile": args.profile,
+            "provider_used": provider_used,
+            "attempts": len(all_attempts),
+            "exit_code": exit_code,
+            "duration_ms": now_ms() - wall_start,
+            "order": order,
+            "workdir": workdir,
+            "tier": tier,
+            "tier_source": tier_source,
+            "session_id": session_id,
+            "resumed": bool(args.resume is not None),
+            "advisor": False,
+            "native_sessions": meta.get("native", {}),
+            "attempt_detail": all_attempts,
+        }
+    )
+    print_footer(session_id, provider_used, tier, quiet)
+    return exit_code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("agent-loop: interrupted", file=sys.stderr)
+        sys.exit(130)

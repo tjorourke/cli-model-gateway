@@ -8,6 +8,7 @@ The supplied config is for Solo Enterprise for agentgateway. I run the gateway i
 
 - [Setup guide for macOS](docs/setup.md)
 - [Routing Vertex AI through a corporate gateway](docs/vertex-corporate-gateway.md)
+- [agent-loop: one front door to claude, codex and opencode](docs/agent-loop.md)
 - [Rendered native config example](agentgateway/agentgateway.rendered.example.yaml)
 - [Claude profiles example](claude-profiles.example.json)
 - [Agent skill for setting up the gateway](skills/setup-subscription-model-gateway/SKILL.md)
@@ -1138,6 +1139,7 @@ Note: as configured here, neither the proxy nor the UI has any authentication of
 node --test cli-openai-bridge/test/*.test.js
 node --test gemini-web/test/*.test.js
 node --test grok-web/test/*.test.js
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 No test suite calls the real CLIs or a real browser session, and none needs port 18780 to be free.
