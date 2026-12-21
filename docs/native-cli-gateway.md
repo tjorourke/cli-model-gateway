@@ -12,26 +12,30 @@ This guide makes agentgateway the single front door for coding CLIs. The CLIs ta
 
 ```
 claude --> /v1/messages --> subscription-router plugin --> oauth-tools-medium
-                                                             |-- priority 0 gw-claude-primary-*   --> claude-oauth-injector /primary   --> api.anthropic.com
-                                                             |-- priority 1 gw-claude-secondary-* --> claude-oauth-injector /secondary --> api.anthropic.com
+                            (adds the account tokens)        |-- priority 0 gw-claude-primary-*   --> api.anthropic.com
+                                                             |-- priority 1 gw-claude-secondary-* --> api.anthropic.com
                                                              |-- priority 2 vertex-*   (translated by agentgateway)
                                                              `-- priority 3 or-*       (translated by agentgateway)
 opencode --> /v1/chat/completions --> tools-medium  --> vertex-*, or-*, bridge
 codex    --> /v1/responses        --> responses-medium --> or-*
+
+host timer: sync-claude-oauth-tokens.mjs --> ~/.config/agentgateway/claude-oauth-tokens.json (read by the plugin)
 ```
 
-- **Account selection is a priority group.** The `gw-claude-primary-*` and `gw-claude-secondary-*` models are `provider: anthropic` models whose `baseUrl` is the injector. Failover is agentgateway's own: a 429 or 5xx evicts the target for 900 seconds and the retry policy moves to the next priority, so the second account serves while the first is rate limited, and Vertex AI and OpenRouter serve when both are.
-- **The injector owns the credentials.** `claude-oauth-injector` is a small loopback service. For each request it drops the client's `Authorization` and `x-api-key`, adds the OAuth token of the named profile from `claude-profiles.json` (read from the macOS keychain or `.credentials.json`, the same place Claude Code keeps it) and forwards to `api.anthropic.com`. It filters connection and credential headers and preserves the Messages body. It answers 503 when a profile has no credentials or the bridge's usage gate (`maxUsagePct`) is closed, which makes agentgateway move to the next priority.
-- **Loop prevention.** Only the usage check goes to the bridge. The injector sends inference directly to Anthropic. Keep gateway client settings off the bridge host and out of both host Claude profiles.
+- **Account selection is a priority group.** The `gw-claude-primary-*` and `gw-claude-secondary-*` models are `provider: anthropic` models that go straight to `api.anthropic.com`. Failover is agentgateway's own: a 429 or 5xx evicts the target for 900 seconds and the retry policy moves to the next priority, so the second account serves while the first is rate limited, and Vertex AI and OpenRouter serve when both are.
+- **A host timer copies the credentials.** `scripts/sync-claude-oauth-tokens.mjs` runs every five minutes from launchd. It reads each profile's OAuth token from where Claude Code keeps it (the macOS keychain or `<configDir>/.credentials.json`) and writes them to `~/.config/agentgateway/claude-oauth-tokens.json` with mode 0600. When a token is missing or expires within 15 minutes, it asks the CLI for a zero-token usage reading first, which makes the CLI refresh it. It has no HTTP server and opens no port, and it logs only profile names, whether a token is present and the seconds to expiry.
+- **The plugin adds the tokens.** For an `oauth-tools-*` tier or a `pin-claude-*` model, the subscription-router plugin drops the client's `Authorization` and `x-api-key`, adds the `oauth-2025-04-20` beta flag and a default `anthropic-version`, and puts each usable profile's token in an internal header (`x-agw-claude-primary-auth`, `x-agw-claude-secondary-auth`). Each `gw-claude-*` model turns its own profile's header into `authorization` with `requestTransformation` and removes both. Every other model removes them with `requestHeaders.remove`, so a token never reaches Vertex AI, OpenRouter or the bridge. The plugin also removes these headers from every incoming request, so a client cannot supply its own.
+- **Usable means valid, unexpired and open.** A profile is usable when its token starts with `sk-ant-oat`, does not expire within 30 seconds, and, for a profile with a usage limit (`maxUsagePct`), the bridge's usage gate reports it open. When the gate reading is missing or older than four quota intervals, a limited profile counts as closed. When the primary account is unusable, the plugin moves the request to `oauth-tools-secondary-<tier>`, the same chain without the primary account. When neither is usable, it moves the request to the `tools-<tier>` chain. A `pin-claude-*` model answers 503 with an Anthropic-style error instead.
+- **Loop prevention.** Only the usage check goes to the bridge. Inference goes directly to Anthropic. Keep gateway client settings off the bridge host and out of both host Claude profiles.
 - **Translation is native.** Use Messages with a Vertex pin to exercise translation. Streaming Responses uses a separate OpenRouter chain.
 - **The subscription-router plugin picks the tier.** It maps Claude Code's model names (`haiku`, `sonnet`, `opus`, `fable`) to `low`, `medium`, `high` and `super-high`, and sends tool-bearing requests to the tool-capable chains. With tools, the plugin checks for Anthropic authentication to choose between the two tool chains. Without tools these aliases may reach the bridge. Use explicit virtual models for the three clients below.
 
 ## Components
 
-1. The gateway, with the models and virtual models in `agentgateway/agentgateway.yaml`.
-2. `claude-oauth-injector` (port 18782, loopback), started with `launchd/local.subscription-model-gateway.injector.plist.template` or `node claude-oauth-injector/src/server.js`.
-3. `cli-openai-bridge` (port 18780) for the subscription CLIs and for the usage gate that the injector consults.
-4. `~/.config/agentgateway/claude-profiles.json`, shared by the bridge and the injector. `primary` is tried first and `secondary` second:
+1. The gateway in a container with the subscription-router plugin (`AGW_PLUGIN_SO`), with the models and virtual models in `agentgateway/agentgateway.yaml`. Native macOS runs skip the plugin, so the `gw-claude-*` models get no token there and answer 401.
+2. The token sync timer, `launchd/local.subscription-model-gateway.token-sync.plist.template`, which `scripts/install-macos.sh` installs alongside the other agents.
+3. `cli-openai-bridge` (port 18780) for the subscription CLIs and for the usage gate that the plugin consults.
+4. `~/.config/agentgateway/claude-profiles.json`, shared by the bridge and the token sync. `primary` is tried first and `secondary` second:
 
 ```json
 {
@@ -42,19 +46,15 @@ codex    --> /v1/responses        --> responses-medium --> or-*
 }
 ```
 
-Log in to each account once on the gateway host, with `CLAUDE_CONFIG_DIR=<configDir> claude`. The injector caches credentials for up to 30 seconds and asks the CLI for a zero-token usage reading when the token is within two minutes of expiry, which makes the CLI refresh it.
-
-Render the injector agent for your machine:
+Log in to each account once on the gateway host, with `CLAUDE_CONFIG_DIR=<configDir> claude`. Then run the sync once by hand and check its status lines:
 
 ```sh
-sed -e "s#__NODE_BIN__#$(command -v node)#; s#__NODE_DIR__#$(dirname "$(command -v node)")#; s#__REPO_DIR__#$PWD#g; s#__HOME__#$HOME#g" \
-  launchd/local.subscription-model-gateway.injector.plist.template \
-  > ~/Library/LaunchAgents/local.subscription-model-gateway.injector.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.subscription-model-gateway.injector.plist
-curl -s http://localhost:18782/status   # profile names, token present, seconds to expiry. No tokens.
+node scripts/sync-claude-oauth-tokens.mjs   # profile=<name> hasToken=true expiresInSec=<n> refreshed=<bool>. No tokens.
 ```
 
-For a new installation, deploy the gateway as in [setup](setup.md). An existing deployment with private overlays must preserve its tracing, policy and Compose overrides. Back it up and validate the combined render before reloading. The stock deployment script replaces the runtime YAML. The container reaches the injector at `host.docker.internal:18782`.
+The plugin reads the file again whenever its modification time or size changes. A missing file means no tokens. A file that cannot be parsed is ignored, and the plugin keeps the tokens it read last.
+
+For a new installation, deploy the gateway as in [setup](setup.md). An existing deployment with private overlays must preserve its tracing, policy and Compose overrides. Back it up and validate the combined render before reloading. The stock deployment script replaces the runtime YAML. A private overlay that adds `requestHeaders` to a model must keep the `remove` list for the internal headers.
 
 ## Client configuration
 
@@ -148,7 +148,7 @@ docker logs --since 2m subscription-model-gateway-agentgateway-1 2>&1 | grep -E 
   | grep -o 'endpoint=[^ ]*\|http.status=[0-9]*\|gen_ai.provider.name=[^ ]*\|gen_ai.request.model=[^ ]*\|agw.ai.original_model=[^ ]*'
 ```
 
-`endpoint=host.docker.internal:18782` with `gen_ai.provider.name=anthropic` means a gateway-owned Claude account served it. `agw.ai.original_model` is the tier or pin that was requested.
+`endpoint=api.anthropic.com:443` with `gen_ai.provider.name=anthropic` means a gateway-owned Claude account served it. `agw.ai.original_model` is the tier or pin that was requested.
 
 ## Observe
 
@@ -165,13 +165,13 @@ docker logs --since 2m subscription-model-gateway-agentgateway-1 2>&1 | grep -E 
 
 ## Repeatable checks on the gateway host
 
-Run the first command to read recent Enterprise request metadata. The second sends billable requests through the three local CLIs and four curl probes. Use a private HTTPS listener and a host with the injector, Vertex, OpenRouter, metrics and Jaeger enabled.
+Run the first command to read recent Enterprise request metadata. The second sends billable requests through the three local CLIs and four curl probes. Use a private HTTPS listener and a host with the token sync, Vertex, OpenRouter, metrics and Jaeger enabled.
 
 ```sh
 python3 scripts/verify-native-cli.py --minutes 30
 GATEWAY_URL="https://<gateway-host>:8448" python3 scripts/verify-native-cli.py --live
 ```
 
-The live check creates an isolated temporary home under the private gateway directory. Each tool prompt asks the client to read a different value from a sample README. The expected value stays out of the prompt. The verifier checks the answer, request time, host, client, route, resolved provider, token counts and Jaeger trace. It also checks aggregate token counter increases and the router tier header for `auto`. Run during a quiet interval because counters include concurrent traffic. A closed account should fail its individual pin check even when the pooled route succeeds.
+The live check creates an isolated temporary home under the private gateway directory. Each tool prompt asks the client to read a different value from a sample README. The expected value stays out of the prompt. The verifier checks the answer, request time, host, client, route, resolved provider, token counts and Jaeger trace. A Claude account request must go directly to `api.anthropic.com`, and any request through the retired loopback hop on port 18782 fails the check. It also checks aggregate token counter increases and the router tier header for `auto`. Run during a quiet interval because counters include concurrent traffic. A closed account should fail its individual pin check even when the pooled route succeeds.
 
 In Grafana Explore, select Prometheus and query `sum by (gen_ai_system, gen_ai_response_model) (increase(agentgateway_gen_ai_client_token_usage_sum[5m]))`. For a single request, paste the printed trace ID into the Tempo trace ID search or open `http://localhost:16686/trace/<trace-id>` on the host. A trace ID in SQLite alone does not confirm export. The verifier never prints request or response bodies.

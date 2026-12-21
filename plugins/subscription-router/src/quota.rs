@@ -16,12 +16,16 @@ use crate::transport::{Origin, Outbound, Transport};
 
 /// Largest status response that is read.
 const MAX_STATUS_BYTES: usize = 1024 * 1024;
+/// OAuth gating reuses a snapshot this many TTLs old while another request refreshes it.
+const OAUTH_SNAPSHOT_TTLS: u32 = 4;
 
 /// One subscription profile as reported by the status endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ProfileStatus {
     pub open: Option<bool>,
+    /// True when the bridge enforces a usage cap on the profile, so `open` is meaningful.
+    pub gated: Option<bool>,
     pub five_hour_pct: Option<f64>,
     pub seven_day_pct: Option<f64>,
 }
@@ -98,6 +102,8 @@ impl QuotaFileState {
 pub enum GateReason {
     ManualCap,
     ProfilesExhausted,
+    /// No gateway-owned Claude profile can serve an OAuth model.
+    OAuthProfileUnavailable,
 }
 
 impl GateReason {
@@ -105,6 +111,7 @@ impl GateReason {
         match self {
             GateReason::ManualCap => "manual-cap",
             GateReason::ProfilesExhausted => "profiles-exhausted",
+            GateReason::OAuthProfileUnavailable => "oauth-profile-unavailable",
         }
     }
 }
@@ -188,10 +195,16 @@ impl QuotaGate {
     /// Polls the status endpoint if the cache is stale and no other request is
     /// already doing so. Concurrent requests fail open until a fresh snapshot is available.
     pub(crate) async fn refresh_if_stale(&self, transport: &dyn Transport, origin: Origin<'_>) {
+        if !self.model_profiles.is_empty() {
+            self.poll_if_stale(transport, origin).await;
+        }
+    }
+
+    async fn poll_if_stale(&self, transport: &dyn Transport, origin: Origin<'_>) {
         let Some(url) = self.status_url.as_ref() else {
             return;
         };
-        if self.model_profiles.is_empty() || !self.is_stale() {
+        if !self.is_stale() {
             return;
         }
         let Some(_guard) = RefreshGuard::acquire(&self.refreshing) else {
@@ -247,6 +260,23 @@ impl QuotaGate {
     fn snapshot(&self) -> Option<Arc<Profiles>> {
         let remote = self.remote.read().unwrap_or_else(|e| e.into_inner());
         if remote.polled_at?.elapsed() >= self.ttl {
+            return None;
+        }
+        remote.profiles.clone()
+    }
+
+    /// Profile status for OAuth gating, polling when stale even if no
+    /// `modelProfiles` are configured. `None` when there is no status URL, the
+    /// last poll failed, or the snapshot is too old to trust.
+    pub(crate) async fn oauth_status(
+        &self,
+        transport: &dyn Transport,
+        origin: Origin<'_>,
+    ) -> Option<Arc<Profiles>> {
+        self.status_url.as_ref()?;
+        self.poll_if_stale(transport, origin).await;
+        let remote = self.remote.read().unwrap_or_else(|e| e.into_inner());
+        if remote.polled_at?.elapsed() >= self.ttl.saturating_mul(OAUTH_SNAPSHOT_TTLS) {
             return None;
         }
         remote.profiles.clone()

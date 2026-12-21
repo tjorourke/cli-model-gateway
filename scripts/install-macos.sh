@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs or refreshes the subscription-model-gateway LaunchAgents on macOS. Safe to run
-# again: it checks the prerequisites, renders both agents from the templates in launchd/
+# again: it checks the prerequisites, renders the agents from the templates in launchd/
 # for this checkout and this user, and restarts them. It works from any checkout location.
 # It never reads or prints the contents of the secrets file.
 #
@@ -12,7 +12,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 agentgateway_bin="$HOME/.agentgateway/bin/agentgateway"
 env_file="$HOME/.config/agentgateway/env"
 agents_dir="$HOME/Library/LaunchAgents"
-labels="local.subscription-model-gateway.bridge local.subscription-model-gateway.agentgateway"
+labels="local.subscription-model-gateway.bridge local.subscription-model-gateway.agentgateway local.subscription-model-gateway.token-sync"
 domain="gui/$(id -u)"
 
 say() { echo "install-macos: $*"; }
@@ -62,7 +62,7 @@ render_plist() {
 # --- Checks ---------------------------------------------------------------
 [ "$(uname -s)" = "Darwin" ] || die "this script is for macOS only"
 
-# launchd does not use your shell's PATH, so the bridge agent gets an absolute Node.js
+# launchd does not use your shell's PATH, so the Node.js agents get an absolute Node.js
 # path: NODE_BIN if set, otherwise Homebrew's, otherwise the first node on PATH.
 node_bin="${NODE_BIN:-/opt/homebrew/bin/node}"
 if [ ! -x "$node_bin" ] && [ -z "${NODE_BIN:-}" ]; then
@@ -87,6 +87,7 @@ fi
 
 for file in \
   "$root/cli-openai-bridge/src/server.js" \
+  "$root/scripts/sync-claude-oauth-tokens.mjs" \
   "$root/agentgateway/agentgateway.yaml" \
   "$root/agentgateway/agentgateway.no-openrouter.yaml" \
   "$root/agentgateway/costs-local-zero.json" \
@@ -145,6 +146,18 @@ for label in $(printf '%s\n' "$legacy_labels" | sort -u); do
   fi
 done
 
+# Migration: the loopback claude-oauth-injector agent is retired. The subscription-router
+# plugin now adds the Claude OAuth tokens itself, from the file the token-sync agent writes.
+retired_label="local.subscription-model-gateway.injector"
+if launchctl bootout "$domain/$retired_label" 2>/dev/null; then
+  say "stopped the retired agent $retired_label"
+fi
+plist="$agents_dir/$retired_label.plist"
+if [ -f "$plist" ] && grep -q 'claude-oauth-injector/src/server\.js' "$plist"; then
+  rm -f "$plist"
+  say "removed the retired $plist"
+fi
+
 # The gemini-web and grok-web daemons keep their JavaScript in memory. Stop them so
 # that the next request starts them again from this checkout.
 for cli in gemini-web grok-web; do
@@ -193,4 +206,4 @@ for label in $labels; do
   say "started $label"
 done
 
-say "done. Logs: ~/Library/Logs/cli-openai-bridge.log and ~/Library/Logs/agentgateway-cli.log"
+say "done. Logs: ~/Library/Logs/cli-openai-bridge.log, ~/Library/Logs/agentgateway-cli.log and ~/Library/Logs/claude-oauth-token-sync.log"

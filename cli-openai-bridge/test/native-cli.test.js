@@ -23,6 +23,7 @@ for (const variant of ['agentgateway', 'agentgateway.no-openrouter']) {
     const [name, ...lines] = entry.split('\n');
     return [name, lines.join('\n')];
   }));
+  const INTERNAL = 'x-agw-claude-primary-auth, x-agw-claude-secondary-auth';
   const targets = name => [...blocks.get(name).matchAll(/- model: (\S+)/g)].map(match => match[1]);
   for (const [tier, family] of Object.entries({ low: 'haiku', medium: 'sonnet', high: 'opus', 'super-high': 'fable' })) {
     test(`${variant}: ${tier} native CLI targets cannot call either CLI through the bridge`, () => {
@@ -32,10 +33,16 @@ for (const variant of ['agentgateway', 'agentgateway.no-openrouter']) {
       for (const [i, account] of accounts.entries()) {
         const backend = blocks.get(chain[i]);
         assert.match(backend, /provider: anthropic/);
-        assert.ok(backend.includes(`:18782/${account}/v1`));
+        // Direct to Anthropic: no baseUrl, and the token comes from the plugin's internal header.
+        assert.doesNotMatch(backend, /baseUrl/);
+        assert.ok(backend.includes(`authorization: 'request.headers["x-agw-claude-${account}-auth"]'`));
+        assert.ok(backend.includes(`remove: [${INTERNAL}]`));
+        assert.doesNotMatch(backend, /requestHeaders:/);
         assert.match(backend, /response.code == 429 \|\| response.code >= 500/);
       }
       for (const name of chain.slice(2)) assert.match(blocks.get(name), /provider: (vertex|openrouter)/);
+      const secondary = targets(`oauth-tools-secondary-${tier}`);
+      assert.deepEqual(secondary, [`gw-claude-secondary-${family}`, ...chain.slice(2)]);
       const responses = `responses-${tier}`;
       if (variant.endsWith('no-openrouter')) {
         assert.ok(!blocks.has(responses));
@@ -45,4 +52,20 @@ for (const variant of ['agentgateway', 'agentgateway.no-openrouter']) {
       }
     });
   }
+
+  test(`${variant}: only gateway-owned Claude models can read the internal auth headers`, () => {
+    assert.doesNotMatch(text, /:18782/);
+    const models = text.slice(text.indexOf('\n  models:\n'), text.indexOf('\n  virtualModels:\n'));
+    const names = [...models.matchAll(/^    - name: (\S+)$/gm)].map(match => match[1]);
+    assert.ok(names.length > 8);
+    for (const name of names) {
+      const block = blocks.get(name);
+      if (name.startsWith('gw-claude-')) {
+        assert.match(block, /requestTransformation:/, name);
+      } else {
+        assert.ok(block.includes(`requestHeaders:\n        remove: [${INTERNAL}]`), name);
+        assert.doesNotMatch(block, /x-agw-claude-[a-z]+-auth"\]/, name);
+      }
+    }
+  });
 }

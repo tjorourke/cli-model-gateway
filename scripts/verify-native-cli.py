@@ -20,7 +20,7 @@ SELECT started_at, user_agent_name, http_status,
        json_extract(attributes_json, '$."agw.ai.original_model"'),
        gen_ai_provider_name, gen_ai_response_model, input_tokens, output_tokens,
        json_extract(attributes_json, '$."gen_ai.response.finish_reasons"'),
-       trace_id, json_extract(attributes_json, '$.endpoint') LIKE '%:18782',
+       trace_id, json_extract(attributes_json, '$.endpoint'),
        json_extract(attributes_json, '$."http.host"'),
        json_extract(attributes_json, '$."http.path"')
 FROM request_logs
@@ -31,6 +31,12 @@ ORDER BY started_at DESC LIMIT 100
 ROUTE = re.compile(r'(?:(?:oauth-tools-|tools-|responses-)?(?:low|medium|high|super-high)|grok|pin-(?:claude-(?:primary|secondary)|gcp(?:-gemini)?|or))')
 MODEL = re.compile(r'(?:(?:anthropic|google|openai|x-ai)/)?(?:claude|gemini|grok|gpt|codex)[a-z0-9.-]{1,40}')
 PROVIDERS = {'anthropic', 'custom', 'openrouter', 'gcp.vertex_ai'}
+ANTHROPIC_API = 'api.anthropic.com'
+
+
+def direct(endpoint):
+    """A gateway-owned Claude account goes straight to the Anthropic API, never via a local hop."""
+    return endpoint in (ANTHROPIC_API, ANTHROPIC_API + ':443')
 
 
 def history(db, start):
@@ -38,12 +44,12 @@ def history(db, start):
 
 
 def summarize(row):
-    when, client, status, route, provider, model, inp, out, finish, trace, injector, *_ = row
+    when, client, status, route, provider, model, inp, out, finish, trace, endpoint, *_ = row
     backend = provider if provider in PROVIDERS else '-'
     served = model if MODEL.fullmatch(model or '') else '-'
     tid = trace if re.fullmatch('[a-f0-9]{32}', trace or '') else '-'
     print(when[:19], client, status, route, backend, served, f'in={inp} out={out}',
-          'injector' if injector else '', 'tool' if 'tool_use' in (finish or '') else '', tid)
+          'direct' if direct(endpoint) else '', 'tool' if 'tool_use' in (finish or '') else '', tid)
 
 
 def get(url):
@@ -151,7 +157,7 @@ def live(db, url):
             for _ in range(60):
                 rows = [r for r in history(db, start) if r[1:4] == (client, 200, route)
                         and r[11] in (host, host + ':8448') and (r[12] or '').split('?')[0] == path]
-                matches = [r for r in rows if r[4] == provider_name and (r[4] != 'anthropic' or r[10])
+                matches = [r for r in rows if r[4] == provider_name and (r[4] != 'anthropic' or direct(r[10]))
                            and (r[6] or 0) > 0 and (r[7] or 0) > 0]
                 if matches and any(traced(r[9]) for r in matches):
                     break
@@ -161,7 +167,9 @@ def live(db, url):
                 passed = False
             for row in rows:
                 summarize(row)
-            ok = expected in result.splitlines() and bool(matches)
+            # No request may still go through the retired loopback injector on port 18782.
+            ok = expected in result.splitlines() and bool(matches) and not any(
+                (r[10] or '').endswith(':18782') for r in rows)
             print(client, route, 'file read' if tool else 'OK prompt', 'PASS' if ok else 'FAIL')
             passed &= ok
         after = counters()

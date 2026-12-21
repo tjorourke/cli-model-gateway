@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentgateway_sdk::{Error, Result};
-use http::{HeaderValue, Uri};
+use http::{HeaderName, HeaderValue, Uri};
 use serde::{Deserialize, Serialize};
 
 /// Subscription tier a request is routed to.
@@ -135,6 +135,18 @@ pub struct Config {
     /// CEL property path read in the response phase to name the backend in
     /// alerts, e.g. `["llm", "provider"]`. An unset property reads as `unknown`.
     pub backend_property: Vec<String>,
+    /// Token file written by the host token sync. Setting it enables native
+    /// OAuth injection for gateway-owned Claude accounts.
+    pub oauth_tokens_file: Option<String>,
+    /// Profile name -> internal header that carries its `Bearer` token to the
+    /// model's request transformation, e.g. `primary -> x-agw-claude-primary-auth`.
+    pub oauth_profiles: HashMap<String, String>,
+    /// Pinned model -> the one profile that serves it, with no fallback.
+    pub oauth_pin_models: HashMap<String, String>,
+    /// Profiles in the order the `oauthToolTierModels` chains try them.
+    pub oauth_tier_order: Vec<String>,
+    /// Tier -> model whose chain starts at the second profile of `oauthTierOrder`.
+    pub oauth_secondary_tier_models: HashMap<Tier, String>,
 }
 
 impl Default for Config {
@@ -170,8 +182,36 @@ impl Default for Config {
             alert_cooldown_seconds: 3600,
             callout_timeout_ms: 3000,
             backend_property: vec!["llm".into(), "provider".into()],
+            oauth_tokens_file: None,
+            oauth_profiles: HashMap::new(),
+            oauth_pin_models: HashMap::new(),
+            oauth_tier_order: vec!["primary".into(), "secondary".into()],
+            oauth_secondary_tier_models: HashMap::new(),
         }
     }
+}
+
+/// Internal auth headers must match this shape, so the client-spoofing strip covers them.
+pub const OAUTH_HEADER_PREFIX: &str = "x-agw-claude-";
+pub const OAUTH_HEADER_SUFFIX: &str = "-auth";
+
+/// True for a header name the plugin reserves for gateway-owned Claude tokens.
+pub fn is_oauth_header(name: &str) -> bool {
+    name.len() > OAUTH_HEADER_PREFIX.len() + OAUTH_HEADER_SUFFIX.len()
+        && name.starts_with(OAUTH_HEADER_PREFIX)
+        && name.ends_with(OAUTH_HEADER_SUFFIX)
+}
+
+/// Validated native OAuth injection settings.
+#[derive(Debug, Clone)]
+pub struct OAuthSettings {
+    pub tokens_file: PathBuf,
+    /// Profile name -> internal header name.
+    pub profile_headers: HashMap<String, HeaderName>,
+    /// Pinned model -> profile name.
+    pub pin_models: HashMap<String, String>,
+    pub tier_order: Vec<String>,
+    pub secondary_tier_models: HashMap<Tier, String>,
 }
 
 /// Upstream model name for each tier.
@@ -231,6 +271,8 @@ pub struct Settings {
     pub alert_cooldown_seconds: u64,
     pub callout_timeout: Duration,
     pub backend_property: Vec<String>,
+    /// `None` when `oauthTokensFile` is unset.
+    pub oauth: Option<OAuthSettings>,
 }
 
 fn invalid(message: impl std::fmt::Display) -> Error {
@@ -263,6 +305,96 @@ fn lowercase_keys(field: &str, map: HashMap<String, Tier>) -> Result<HashMap<Str
         out.insert(key, tier);
     }
     Ok(out)
+}
+
+/// The raw `oauth*` fields, split out of [`Config`] for validation.
+struct OAuthConfig {
+    tokens_file: Option<String>,
+    profiles: HashMap<String, String>,
+    pin_models: HashMap<String, String>,
+    tier_order: Vec<String>,
+    secondary: HashMap<Tier, String>,
+}
+
+/// Validates the `oauth*` fields. `None` when injection is not configured.
+fn oauth_settings(
+    config: OAuthConfig,
+    validate_tier_map: impl Fn(&str, HashMap<Tier, String>) -> Result<HashMap<Tier, String>>,
+) -> Result<Option<OAuthSettings>> {
+    let OAuthConfig {
+        tokens_file,
+        profiles,
+        pin_models,
+        tier_order: raw_tier_order,
+        secondary,
+    } = config;
+    let Some(tokens_file) = non_empty(tokens_file) else {
+        if !profiles.is_empty() || !pin_models.is_empty() || !secondary.is_empty() {
+            return Err(invalid(
+                "oauthProfiles, oauthPinModels and oauthSecondaryTierModels need oauthTokensFile",
+            ));
+        }
+        return Ok(None);
+    };
+    if profiles.is_empty() {
+        return Err(invalid(
+            "oauthTokensFile needs at least one oauthProfiles entry",
+        ));
+    }
+    let mut profile_headers = HashMap::with_capacity(profiles.len());
+    for (profile, header) in profiles {
+        let profile = profile.trim().to_owned();
+        if profile.is_empty() {
+            return Err(invalid("oauthProfiles has an empty profile name"));
+        }
+        let header = header.trim().to_ascii_lowercase();
+        let name = HeaderName::from_bytes(header.as_bytes())
+            .ok()
+            .filter(|name| is_oauth_header(name.as_str()))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "oauthProfiles.{profile} must be a header named {OAUTH_HEADER_PREFIX}<name>{OAUTH_HEADER_SUFFIX}"
+                ))
+            })?;
+        profile_headers.insert(profile, name);
+    }
+    let known = |field: &str, profile: &str| -> Result<String> {
+        let profile = profile.trim();
+        if profile_headers.contains_key(profile) {
+            Ok(profile.to_owned())
+        } else {
+            Err(invalid(format!(
+                "{field} names profile '{profile}', which is not in oauthProfiles"
+            )))
+        }
+    };
+    let mut tier_order: Vec<String> = Vec::with_capacity(raw_tier_order.len());
+    for profile in &raw_tier_order {
+        let profile = known("oauthTierOrder", profile)?;
+        if tier_order.contains(&profile) {
+            return Err(invalid(format!("oauthTierOrder lists '{profile}' twice")));
+        }
+        tier_order.push(profile);
+    }
+    if tier_order.is_empty() {
+        return Err(invalid("oauthTierOrder must not be empty"));
+    }
+    let mut pins = HashMap::with_capacity(pin_models.len());
+    for (model, profile) in pin_models {
+        let model = model.trim().to_owned();
+        if model.is_empty() {
+            return Err(invalid("oauthPinModels has an empty key"));
+        }
+        let profile = known(&format!("oauthPinModels.{model}"), &profile)?;
+        pins.insert(model, profile);
+    }
+    Ok(Some(OAuthSettings {
+        tokens_file: PathBuf::from(tokens_file),
+        profile_headers,
+        pin_models: pins,
+        tier_order,
+        secondary_tier_models: validate_tier_map("oauthSecondaryTierModels", secondary)?,
+    }))
 }
 
 impl Settings {
@@ -345,6 +477,16 @@ impl Settings {
         let tool_tier_models = validate_tier_map("toolTierModels", config.tool_tier_models)?;
         let oauth_tool_tier_models =
             validate_tier_map("oauthToolTierModels", config.oauth_tool_tier_models)?;
+        let oauth = oauth_settings(
+            OAuthConfig {
+                tokens_file: config.oauth_tokens_file,
+                profiles: config.oauth_profiles,
+                pin_models: config.oauth_pin_models,
+                tier_order: config.oauth_tier_order,
+                secondary: config.oauth_secondary_tier_models,
+            },
+            validate_tier_map,
+        )?;
         let model_aliases = lowercase_keys("modelAliases", config.model_aliases)?;
 
         let mut task_kind_tiers: HashMap<String, Tier> = DEFAULT_TASK_KINDS
@@ -434,6 +576,7 @@ impl Settings {
             alert_cooldown_seconds: config.alert_cooldown_seconds,
             callout_timeout: Duration::from_millis(config.callout_timeout_ms),
             backend_property: config.backend_property,
+            oauth,
         })
     }
 

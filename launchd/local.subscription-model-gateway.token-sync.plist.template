@@ -3,32 +3,28 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>local.subscription-model-gateway.injector</string>
+	<string>local.subscription-model-gateway.token-sync</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>__NODE_BIN__</string>
-		<string>__REPO_DIR__/claude-oauth-injector/src/server.js</string>
+		<string>__REPO_DIR__/scripts/sync-claude-oauth-tokens.mjs</string>
 	</array>
 	<key>WorkingDirectory</key>
-	<string>__REPO_DIR__/claude-oauth-injector</string>
+	<string>__REPO_DIR__</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
 		<string>__HOME__/.local/bin:__NODE_DIR__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
 		<key>HOME</key>
 		<string>__HOME__</string>
-		<key>INJECTOR_PORT</key>
-		<string>18782</string>
-		<key>INJECTOR_GATE_STATUS_URL</key>
-		<string>http://localhost:18780/claude/profiles/status</string>
 	</dict>
+	<key>StartInterval</key>
+	<integer>300</integer>
 	<key>RunAtLoad</key>
 	<true/>
-	<key>KeepAlive</key>
-	<true/>
 	<key>StandardOutPath</key>
-	<string>__HOME__/Library/Logs/claude-oauth-injector.log</string>
+	<string>__HOME__/Library/Logs/claude-oauth-token-sync.log</string>
 	<key>StandardErrorPath</key>
-	<string>__HOME__/Library/Logs/claude-oauth-injector.log</string>
+	<string>__HOME__/Library/Logs/claude-oauth-token-sync.log</string>
 </dict>
 </plist>

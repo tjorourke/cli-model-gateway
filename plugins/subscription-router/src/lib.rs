@@ -6,6 +6,10 @@
 //! - **Quota gating.** A request whose model or tier is capped (quota file) or
 //!   whose subscription profiles are all exhausted (polled status endpoint)
 //!   gets an OpenAI-style 503 instead of reaching a backend.
+//! - **Native OAuth injection.** Pinned and OAuth-tier models get each
+//!   eligible gateway-owned Claude profile's token in an internal header that
+//!   the model's request transformation turns into `authorization`. Tiers whose
+//!   first profile is out move to the next profile's chain or the tool tier.
 //! - **Auth-expiry alerts.** A 401/403, or a 502/503 that names an expired
 //!   login, raises one alert per backend/model until that pair answers 200.
 //!
@@ -37,6 +41,7 @@ use serde_json::Value;
 mod alerts;
 mod body;
 pub mod config;
+mod oauth;
 mod quota;
 mod routing;
 mod timeout;
@@ -44,8 +49,9 @@ mod transport;
 
 use alerts::AlertManager;
 use body::{Buffered, ModelProbe, ReplayBody, probe_model, read_up_to, splice_model};
-use config::{Config, Settings, Tier};
-use quota::{GateDecision, QuotaGate};
+use config::{Config, Settings, Tier, is_oauth_header};
+use oauth::{Plan, TokenStore};
+use quota::{GateDecision, GateReason, QuotaGate};
 use routing::{has_tools, prompt_stats, select_tier};
 use transport::{HostTransport, Origin, Transport};
 
@@ -58,6 +64,8 @@ const CALLER_HEADER: HeaderName = HeaderName::from_static("x-caller");
 const AUTHORIZATION_HEADER: HeaderName = HeaderName::from_static("authorization");
 const X_API_KEY_HEADER: HeaderName = HeaderName::from_static("x-api-key");
 const ANTHROPIC_KEY_PREFIX: &str = "sk-ant-";
+const ANTHROPIC_BETA_HEADER: HeaderName = HeaderName::from_static("anthropic-beta");
+const ANTHROPIC_VERSION_HEADER: HeaderName = HeaderName::from_static("anthropic-version");
 /// Set on the upstream request and on the response of an auto-routed request.
 const TIER_HEADER: HeaderName = HeaderName::from_static("x-subscription-router-tier");
 /// Marks a 503 that this plugin produced.
@@ -67,6 +75,8 @@ pub struct SubscriptionRouter {
     settings: Settings,
     quota: QuotaGate,
     alerts: AlertManager,
+    /// `Some` when native OAuth injection is configured.
+    oauth_tokens: Option<TokenStore>,
     transport: Arc<dyn Transport>,
 }
 
@@ -84,6 +94,10 @@ impl SubscriptionRouter {
         Self {
             quota: QuotaGate::new(&settings),
             alerts: AlertManager::new(&settings),
+            oauth_tokens: settings
+                .oauth
+                .as_ref()
+                .map(|oauth| TokenStore::new(oauth.tokens_file.clone())),
             settings,
             transport,
         }
@@ -109,14 +123,25 @@ impl SubscriptionRouter {
         decision: &GateDecision,
         tier: Option<Tier>,
     ) -> HttpRequestAction<ResponseState> {
-        let body = serde_json::json!({
-            "error": {
-                "message": decision.message,
-                "type": "insufficient_quota",
-                "param": null,
-                "code": "subscription_quota_exceeded",
-            }
-        });
+        let body = match decision.reason {
+            // Claude clients read Anthropic's error envelope.
+            GateReason::OAuthProfileUnavailable => serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": decision.message,
+                    "code": "claude_profile_unavailable",
+                }
+            }),
+            GateReason::ManualCap | GateReason::ProfilesExhausted => serde_json::json!({
+                "error": {
+                    "message": decision.message,
+                    "type": "insufficient_quota",
+                    "param": null,
+                    "code": "subscription_quota_exceeded",
+                }
+            }),
+        };
         let mut headers = vec![
             Header::new(CONTENT_TYPE, HeaderValue::from_static("application/json")),
             Header::new(RETRY_AFTER, self.settings.retry_after.clone()),
@@ -186,6 +211,28 @@ fn has_anthropic_auth(request: &RequestContext) -> bool {
     false
 }
 
+/// Removes every internal OAuth header the client sent, so a client can never
+/// choose the account token a backend receives.
+fn strip_internal_headers(request: &RequestContext, settings: &Settings) -> Result<()> {
+    let mut names: Vec<HeaderName> = request
+        .headers()
+        .map(|(name, _)| name)
+        .filter(|name| is_oauth_header(name.as_str()))
+        .collect();
+    if let Some(oauth) = settings.oauth.as_ref() {
+        // Covers hosts that cannot iterate headers.
+        names.extend(oauth.profile_headers.values().cloned());
+    }
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    names.dedup();
+    for name in names {
+        if request.header(&name).is_some() {
+            request.remove_header(name)?;
+        }
+    }
+    Ok(())
+}
+
 fn declared_length(request: &RequestContext) -> Option<u64> {
     header_text(request, &CONTENT_LENGTH)?.trim().parse().ok()
 }
@@ -210,6 +257,7 @@ impl HttpPlugin for SubscriptionRouter {
         request: RequestContext,
     ) -> Result<HttpRequestAction<Self::ResponseState>> {
         let mut state = ResponseState::default();
+        strip_internal_headers(&request, &self.settings)?;
         if !self.is_routed(&request) {
             return Ok(proceed(state));
         }
@@ -367,6 +415,111 @@ impl HttpPlugin for SubscriptionRouter {
                     ),
                 );
                 return Ok(self.gated_response(&decision, state.tier));
+            }
+        }
+
+        if let Some(current) = model.clone()
+            && let Some(oauth) = self.settings.oauth.as_ref()
+            && let Some(tokens) = self.oauth_tokens.as_ref()
+            && let Some(target) = oauth::target(&self.settings, oauth, &current)
+        {
+            let status = self
+                .quota
+                .oauth_status(self.transport.as_ref(), Origin::Request(&request))
+                .await;
+            let plan = oauth::plan(
+                &self.settings,
+                oauth,
+                &current,
+                target,
+                &tokens.tokens(),
+                status.as_deref(),
+                oauth::now_ms(),
+            );
+            // The client's own credentials never reach a gateway-owned account
+            // or its fallbacks.
+            request.remove_header(AUTHORIZATION_HEADER)?;
+            request.remove_header(X_API_KEY_HEADER)?;
+            let next = match plan {
+                Plan::Unavailable { message, skipped } => {
+                    note(&request, "gated", &true);
+                    note(
+                        &request,
+                        "gateReason",
+                        GateReason::OAuthProfileUnavailable.as_str(),
+                    );
+                    log(
+                        LogLevel::Info,
+                        format!(
+                            "subscription-router: oauth unavailable model={current} skipped=[{}]",
+                            oauth::describe_skipped(&skipped)
+                        ),
+                    );
+                    let decision = GateDecision {
+                        reason: GateReason::OAuthProfileUnavailable,
+                        message,
+                    };
+                    return Ok(self.gated_response(&decision, state.tier));
+                }
+                Plan::Fallback {
+                    model: next,
+                    skipped,
+                } => {
+                    note(&request, "oauthFallback", &true);
+                    log(
+                        LogLevel::Info,
+                        format!(
+                            "subscription-router: oauth fallback model={current} -> {next} skipped=[{}]",
+                            oauth::describe_skipped(&skipped)
+                        ),
+                    );
+                    next
+                }
+                Plan::Inject {
+                    model: next,
+                    headers,
+                    used,
+                    skipped,
+                } => {
+                    let beta = request
+                        .header_all(&ANTHROPIC_BETA_HEADER)
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let beta = HeaderValue::from_str(&oauth::merge_beta(Some(&beta)))
+                        .map_err(|_| Error::msg("invalid anthropic-beta header"))?;
+                    request.set_header(ANTHROPIC_BETA_HEADER, beta)?;
+                    if request.header(&ANTHROPIC_VERSION_HEADER).is_none() {
+                        request.set_header(
+                            ANTHROPIC_VERSION_HEADER,
+                            HeaderValue::from_static(oauth::DEFAULT_ANTHROPIC_VERSION),
+                        )?;
+                    }
+                    for (name, value) in headers {
+                        request.set_header(name, value)?;
+                    }
+                    note(&request, "oauthProfiles", &used);
+                    log(
+                        LogLevel::Info,
+                        format!(
+                            "subscription-router: oauth model={current} -> {next} profiles=[{}] skipped=[{}]",
+                            used.join(","),
+                            oauth::describe_skipped(&skipped)
+                        ),
+                    );
+                    next
+                }
+            };
+            if next != current {
+                let body = rewritten.as_deref().unwrap_or(&data);
+                if let ModelProbe::Model { span, .. } = probe_model(body)
+                    && let Some(body) = splice_model(body, span, &next)
+                {
+                    rewritten = Some(body);
+                    note(&request, "model", next.as_str());
+                    model = Some(next);
+                }
             }
         }
         state.model = model;

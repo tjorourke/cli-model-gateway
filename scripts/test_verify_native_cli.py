@@ -21,7 +21,7 @@ class VerifyNativeCli(unittest.TestCase):
             started_at, user_agent_name, http_status, attributes_json, gen_ai_provider_name,
             gen_ai_response_model, input_tokens, output_tokens, trace_id, gen_ai_request_model)''')
         self.trace = 'a' * 32
-        self.endpoint = 'host:18782'
+        self.endpoint = 'api.anthropic.com:443'
         self.can_read = True
         self.auto_header = 'low'
 
@@ -71,8 +71,28 @@ class VerifyNativeCli(unittest.TestCase):
         self.trace = 'b' * 32
         self.assertFalse(self.check())
 
-    def test_direct_account_does_not_count_as_injector(self):
+    def test_endpoint_without_port_counts_as_direct(self):
         self.endpoint = 'api.anthropic.com'
+        self.assertTrue(self.check())
+
+    def test_retired_injector_endpoint_fails(self):
+        self.endpoint = 'host.docker.internal:18782'
+        self.assertFalse(self.check())
+
+    def test_retired_injector_row_alongside_direct_row_fails(self):
+        original = self.execute
+
+        def both(args, cwd, env):
+            if args[0] == 'claude' and args[-2] == 'pin-claude-primary':
+                self.endpoint = 'host.docker.internal:18782'
+                original(args, cwd, env)
+                self.endpoint = 'api.anthropic.com:443'
+            return original(args, cwd, env)
+        self.execute = both
+        self.assertFalse(self.check())
+
+    def test_other_anthropic_endpoint_fails(self):
+        self.endpoint = 'api.anthropic.com.example:443'
         self.assertFalse(self.check())
 
     def test_missing_router_header(self):

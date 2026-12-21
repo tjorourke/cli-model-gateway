@@ -1897,3 +1897,686 @@ fn tool_routed_requests_are_not_gated_by_cli_profile_exhaustion() {
     run(&plugin, &mut env, req);
     assert_eq!(model_of(&env), "tools-medium");
 }
+
+// --- native oauth injection ---------------------------------------------------
+
+const PRIMARY_TOKEN: &str = "sk-ant-oat01-primary-test-value";
+const SECONDARY_TOKEN: &str = "sk-ant-oat01-secondary-test-value";
+const PRIMARY_AUTH: HeaderName = HeaderName::from_static("x-agw-claude-primary-auth");
+const SECONDARY_AUTH: HeaderName = HeaderName::from_static("x-agw-claude-secondary-auth");
+
+fn hour_from_now() -> f64 {
+    oauth::now_ms() + 3_600_000.0
+}
+
+fn token(value: &str) -> Value {
+    json!({"accessToken": value, "expiresAt": hour_from_now(), "gated": false})
+}
+
+fn both_tokens() -> Value {
+    json!({"primary": token(PRIMARY_TOKEN), "secondary": token(SECONDARY_TOKEN)})
+}
+
+struct TokenFile {
+    _dir: TempDir,
+    path: PathBuf,
+}
+
+impl TokenFile {
+    fn new(profiles: Value) -> Self {
+        let dir = TempDir::new();
+        let path = dir.file("claude-oauth-tokens.json");
+        let file = Self { _dir: dir, path };
+        file.write(profiles);
+        file
+    }
+
+    fn write(&self, profiles: Value) {
+        let document = json!({"updatedAt": oauth::now_ms(), "profiles": profiles});
+        std::fs::write(&self.path, document.to_string()).unwrap();
+    }
+}
+
+fn oauth_config(tokens: &TokenFile) -> Value {
+    let mut config = tool_routing_config();
+    config["oauthTokensFile"] = json!(path_str(&tokens.path));
+    config["oauthProfiles"] = json!({
+        "primary": "x-agw-claude-primary-auth",
+        "secondary": "x-agw-claude-secondary-auth",
+    });
+    config["oauthPinModels"] = json!({
+        "pin-claude-primary": "primary",
+        "pin-claude-secondary": "secondary",
+    });
+    config["oauthSecondaryTierModels"] = json!({
+        "super-high": "oauth-tools-secondary-super-high",
+        "high": "oauth-tools-secondary-high",
+        "medium": "oauth-tools-secondary-medium",
+        "low": "oauth-tools-secondary-low",
+    });
+    config
+}
+
+fn claude_request(model: &str, headers: &[(&str, &str)]) -> TestRequest {
+    let body = json!({
+        "model": model,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"name": "read", "input_schema": {"type": "object"}}],
+    });
+    let length = body.to_string().len().to_string();
+    let mut headers = headers.to_vec();
+    headers.push(("content-length", &length));
+    messages_request("/v1/messages?beta=true", body, &headers)
+}
+
+const CLIENT_AUTH: (&str, &str) = ("authorization", "Bearer sk-ant-oat01-client-own-value");
+
+fn send(plugin: &SubscriptionRouter, request: TestRequest) -> (TestEnvironment, ResponseState) {
+    let mut env = TestEnvironment::new();
+    let state = run(plugin, &mut env, request);
+    (env, state)
+}
+
+fn header_of(env: &TestEnvironment, name: &str) -> Option<String> {
+    env.request_headers()
+        .get(name)
+        .map(|value| value.to_str().unwrap().to_owned())
+}
+
+fn assert_no_token_logged(env: &TestEnvironment) {
+    for entry in env.logs() {
+        for secret in [
+            PRIMARY_TOKEN,
+            SECONDARY_TOKEN,
+            "sk-ant-oat01-client-own-value",
+        ] {
+            assert!(
+                !entry.message.contains(secret),
+                "token leaked into a log: {}",
+                entry.message
+            );
+        }
+    }
+}
+
+fn assert_unavailable(action: HttpRequestAction<ResponseState>) -> Value {
+    let (status, headers, body) = expect_direct(action);
+    assert_eq!(status, 503);
+    assert_eq!(
+        direct_header(&headers, &GATED_HEADER),
+        Some("oauth-profile-unavailable")
+    );
+    assert_eq!(direct_header(&headers, &RETRY_AFTER), Some("60"));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "api_error");
+    assert_eq!(body["error"]["code"], "claude_profile_unavailable");
+    let text = body.to_string();
+    assert!(!text.contains(PRIMARY_TOKEN) && !text.contains(SECONDARY_TOKEN));
+    body
+}
+
+#[test]
+fn oauth_is_off_by_default_and_the_tier_order_defaults_to_primary_then_secondary() {
+    assert!(settings(json!({})).oauth.is_none());
+    let tokens = TokenFile::new(both_tokens());
+    let oauth = settings(oauth_config(&tokens)).oauth.unwrap();
+    assert_eq!(oauth.tier_order, ["primary", "secondary"]);
+    assert_eq!(oauth.profile_headers["primary"], PRIMARY_AUTH);
+    assert_eq!(oauth.profile_headers["secondary"], SECONDARY_AUTH);
+    assert_eq!(oauth.pin_models["pin-claude-secondary"], "secondary");
+}
+
+#[test]
+fn invalid_oauth_config_is_rejected() {
+    let tokens = TokenFile::new(both_tokens());
+    let reject = |patch: &dyn Fn(&mut Value)| {
+        let mut config = oauth_config(&tokens);
+        patch(&mut config);
+        assert!(SubscriptionRouter::new(config).is_err());
+    };
+    reject(&|c| c["oauthTokensFile"] = Value::Null);
+    reject(&|c| c["oauthProfiles"] = json!({}));
+    reject(&|c| c["oauthProfiles"]["primary"] = json!("authorization"));
+    reject(&|c| c["oauthProfiles"]["primary"] = json!("x-agw-claude-primary"));
+    reject(&|c| c["oauthProfiles"]["primary"] = json!("x-agw-claude-auth"));
+    reject(&|c| c["oauthProfiles"]["primary"] = json!("x-agw-claude-bad header-auth"));
+    reject(&|c| c["oauthTierOrder"] = json!([]));
+    reject(&|c| c["oauthTierOrder"] = json!(["primary", "primary"]));
+    reject(&|c| c["oauthTierOrder"] = json!(["primary", "tertiary"]));
+    reject(&|c| c["oauthPinModels"]["pin-claude-tertiary"] = json!("tertiary"));
+    reject(&|c| c["oauthSecondaryTierModels"]["high"] = json!(" "));
+    // Unknown fields are still rejected.
+    reject(&|c| c["oauthTokenFile"] = json!("typo"));
+    // Header names are normalised to lowercase.
+    let mut config = oauth_config(&tokens);
+    config["oauthProfiles"]["primary"] = json!("X-AGW-Claude-Primary-Auth");
+    assert_eq!(
+        settings(config).oauth.unwrap().profile_headers["primary"],
+        PRIMARY_AUTH
+    );
+}
+
+#[test]
+fn spoofed_internal_headers_are_always_stripped() {
+    // Without oauth configured, and on a request that is not inspected.
+    let plugin = plugin(json!({}));
+    let request = TestRequest::get("/v1/models")
+        .header(PRIMARY_AUTH, HeaderValue::from_static("Bearer spoofed"))
+        .header(
+            HeaderName::from_static("x-agw-claude-other-auth"),
+            HeaderValue::from_static("Bearer spoofed"),
+        )
+        .header(
+            HeaderName::from_static("x-agw-claude-note"),
+            HeaderValue::from_static("kept"),
+        );
+    let (env, _) = send(&plugin, request);
+    assert_eq!(header_of(&env, "x-agw-claude-primary-auth"), None);
+    assert_eq!(header_of(&env, "x-agw-claude-other-auth"), None);
+    assert_eq!(
+        header_of(&env, "x-agw-claude-note").as_deref(),
+        Some("kept")
+    );
+
+    // With oauth configured, on a non-OAuth model.
+    let tokens = TokenFile::new(both_tokens());
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, _) = send(
+        &plugin,
+        claude_request(
+            "vertex-opus",
+            &[
+                ("x-agw-claude-secondary-auth", "Bearer spoofed"),
+                CLIENT_AUTH,
+            ],
+        ),
+    );
+    assert_eq!(header_of(&env, "x-agw-claude-secondary-auth"), None);
+    assert_eq!(model_of(&env), "vertex-opus");
+    // Non-OAuth models keep the client's credentials and headers.
+    assert_eq!(
+        header_of(&env, "authorization").as_deref(),
+        Some(CLIENT_AUTH.1)
+    );
+    assert_eq!(header_of(&env, "anthropic-beta"), None);
+}
+
+#[test]
+fn an_eligible_primary_keeps_the_tier_model_and_gets_every_eligible_token() {
+    let tokens = TokenFile::new(both_tokens());
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, state) = send(
+        &plugin,
+        claude_request(
+            "oauth-tools-medium",
+            &[
+                CLIENT_AUTH,
+                ("x-api-key", "sk-ant-api03-client-key"),
+                ("anthropic-beta", "claude-code-20250219, oauth-2025-04-20"),
+                ("x-agw-claude-primary-auth", "Bearer spoofed"),
+            ],
+        ),
+    );
+    assert_eq!(model_of(&env), "oauth-tools-medium");
+    assert_eq!(state.model.as_deref(), Some("oauth-tools-medium"));
+    assert_eq!(
+        header_of(&env, "x-agw-claude-primary-auth"),
+        Some(format!("Bearer {PRIMARY_TOKEN}"))
+    );
+    assert_eq!(
+        header_of(&env, "x-agw-claude-secondary-auth"),
+        Some(format!("Bearer {SECONDARY_TOKEN}"))
+    );
+    assert_eq!(header_of(&env, "authorization"), None);
+    assert_eq!(header_of(&env, "x-api-key"), None);
+    assert_eq!(
+        header_of(&env, "anthropic-beta").as_deref(),
+        Some("claude-code-20250219,oauth-2025-04-20")
+    );
+    assert_eq!(
+        header_of(&env, "anthropic-version").as_deref(),
+        Some("2023-06-01")
+    );
+    assert_eq!(
+        env.metadata()["oauthProfiles"],
+        json!(["primary", "secondary"])
+    );
+    assert_no_token_logged(&env);
+}
+
+#[test]
+fn the_beta_flag_is_added_and_an_explicit_anthropic_version_is_kept() {
+    let tokens = TokenFile::new(both_tokens());
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, _) = send(
+        &plugin,
+        claude_request("oauth-tools-high", &[("anthropic-version", "2024-01-01")]),
+    );
+    assert_eq!(
+        header_of(&env, "anthropic-beta").as_deref(),
+        Some("oauth-2025-04-20")
+    );
+    assert_eq!(
+        header_of(&env, "anthropic-version").as_deref(),
+        Some("2024-01-01")
+    );
+    assert_eq!(oauth::merge_beta(None), "oauth-2025-04-20");
+    assert_eq!(oauth::merge_beta(Some(" a ,, b ")), "a,b,oauth-2025-04-20");
+}
+
+#[test]
+fn an_expired_primary_moves_the_tier_to_the_secondary_chain() {
+    let tokens = TokenFile::new(json!({
+        "primary": {"accessToken": PRIMARY_TOKEN, "expiresAt": oauth::now_ms() - 1000.0},
+        "secondary": token(SECONDARY_TOKEN),
+    }));
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let request = claude_request("oauth-tools-medium", &[CLIENT_AUTH]);
+    let (env, state) = send(&plugin, request);
+    assert_eq!(model_of(&env), "oauth-tools-secondary-medium");
+    assert_eq!(state.model.as_deref(), Some("oauth-tools-secondary-medium"));
+    assert_eq!(header_of(&env, "x-agw-claude-primary-auth"), None);
+    assert_eq!(
+        header_of(&env, "x-agw-claude-secondary-auth"),
+        Some(format!("Bearer {SECONDARY_TOKEN}"))
+    );
+    assert_eq!(header_of(&env, "authorization"), None);
+    let length = header_of(&env, "content-length").unwrap();
+    assert_eq!(length, env.request_body().len().to_string());
+    assert!(
+        env.logs()
+            .iter()
+            .any(|entry| entry.message.contains("skipped=[primary:expired]"))
+    );
+    assert_no_token_logged(&env);
+}
+
+#[test]
+fn a_token_inside_the_expiry_skew_counts_as_expired() {
+    let tokens = TokenFile::new(json!({
+        "primary": {"accessToken": PRIMARY_TOKEN, "expiresAt": oauth::now_ms() + 5_000.0},
+        "secondary": token(SECONDARY_TOKEN),
+    }));
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-low", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-low");
+}
+
+#[test]
+fn only_claude_oauth_access_tokens_are_injected() {
+    for primary in [
+        json!({"accessToken": "sk-ant-api03-a-key", "expiresAt": hour_from_now()}),
+        json!({"accessToken": "", "expiresAt": hour_from_now()}),
+        json!({"accessToken": null, "expiresAt": null}),
+        json!({"accessToken": 42}),
+        json!({"accessToken": "sk-ant-oat01-bad\nvalue", "expiresAt": hour_from_now()}),
+    ] {
+        let tokens =
+            TokenFile::new(json!({"primary": primary, "secondary": token(SECONDARY_TOKEN)}));
+        let plugin = plugin_with(
+            oauth_config(&tokens),
+            MockTransport::new(Reply::Fail("unused")),
+        );
+        let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+        assert_eq!(model_of(&env), "oauth-tools-secondary-high", "{primary}");
+        assert_eq!(header_of(&env, "x-agw-claude-primary-auth"), None);
+    }
+    // A token without an expiry is accepted.
+    let tokens = TokenFile::new(json!({"primary": {"accessToken": PRIMARY_TOKEN}}));
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-high");
+    assert_eq!(
+        header_of(&env, "x-agw-claude-primary-auth"),
+        Some(format!("Bearer {PRIMARY_TOKEN}"))
+    );
+    assert_eq!(header_of(&env, "x-agw-claude-secondary-auth"), None);
+}
+
+#[test]
+fn with_no_eligible_profile_the_tier_falls_back_to_the_tool_tier_without_oauth() {
+    let tokens = TokenFile::new(json!({}));
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, state) = send(
+        &plugin,
+        claude_request("oauth-tools-super-high", &[CLIENT_AUTH]),
+    );
+    assert_eq!(model_of(&env), "tools-super-high");
+    assert_eq!(state.model.as_deref(), Some("tools-super-high"));
+    assert_eq!(header_of(&env, "x-agw-claude-primary-auth"), None);
+    assert_eq!(header_of(&env, "x-agw-claude-secondary-auth"), None);
+    assert_eq!(header_of(&env, "authorization"), None);
+    assert_eq!(header_of(&env, "anthropic-beta"), None);
+    assert_eq!(env.metadata()["oauthFallback"], json!(true));
+
+    // An explicit secondary-chain model falls back the same way.
+    let (env, _) = send(&plugin, claude_request("oauth-tools-secondary-high", &[]));
+    assert_eq!(model_of(&env), "tools-high");
+}
+
+#[test]
+fn a_secondary_chain_model_never_uses_the_primary() {
+    let tokens = TokenFile::new(both_tokens());
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-secondary-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-high");
+    assert_eq!(header_of(&env, "x-agw-claude-primary-auth"), None);
+    assert_eq!(
+        header_of(&env, "x-agw-claude-secondary-auth"),
+        Some(format!("Bearer {SECONDARY_TOKEN}"))
+    );
+}
+
+#[test]
+fn with_no_eligible_profile_and_no_tool_tier_the_request_is_refused() {
+    let tokens = TokenFile::new(json!({}));
+    let mut config = oauth_config(&tokens);
+    config["toolTierModels"] = json!({});
+    let plugin = plugin_with(config, MockTransport::new(Reply::Fail("unused")));
+    let action = block_on(
+        TestEnvironment::new().run_request(&plugin, claude_request("oauth-tools-medium", &[])),
+    )
+    .unwrap();
+    assert_unavailable(action);
+}
+
+#[test]
+fn pins_use_exactly_their_profile() {
+    let tokens = TokenFile::new(both_tokens());
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, state) = send(
+        &plugin,
+        claude_request("pin-claude-secondary", &[CLIENT_AUTH]),
+    );
+    assert_eq!(model_of(&env), "pin-claude-secondary");
+    assert_eq!(state.model.as_deref(), Some("pin-claude-secondary"));
+    assert_eq!(header_of(&env, "x-agw-claude-primary-auth"), None);
+    assert_eq!(
+        header_of(&env, "x-agw-claude-secondary-auth"),
+        Some(format!("Bearer {SECONDARY_TOKEN}"))
+    );
+    assert_eq!(header_of(&env, "authorization"), None);
+    assert_eq!(
+        header_of(&env, "anthropic-beta").as_deref(),
+        Some("oauth-2025-04-20")
+    );
+}
+
+#[test]
+fn an_ineligible_pin_gets_an_anthropic_503_and_no_alert() {
+    let tokens = TokenFile::new(json!({
+        "primary": {"accessToken": PRIMARY_TOKEN, "expiresAt": oauth::now_ms() - 1.0},
+        "secondary": token(SECONDARY_TOKEN),
+    }));
+    let transport = MockTransport::new(Reply::Ok(200, Vec::new()));
+    let mut config = oauth_config(&tokens);
+    config["alertWebhookUrl"] = json!(WEBHOOK);
+    let plugin = plugin_with(config, transport.clone());
+    let mut env = TestEnvironment::new();
+    let action =
+        block_on(env.run_request(&plugin, claude_request("pin-claude-primary", &[]))).unwrap();
+    let body = assert_unavailable(action);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("'primary'")
+    );
+    assert_eq!(
+        env.metadata()["gateReason"],
+        json!("oauth-profile-unavailable")
+    );
+    assert_no_token_logged(&env);
+
+    let response = error_response(503, "{}").header(
+        GATED_HEADER,
+        HeaderValue::from_static("oauth-profile-unavailable"),
+    );
+    block_on(env.run_response(&plugin, ResponseState::default(), response)).unwrap();
+    assert_eq!(transport.calls(), 0);
+}
+
+fn status_rows(rows: Value) -> Arc<MockTransport> {
+    MockTransport::ok(json!({"profiles": rows}))
+}
+
+fn status_config(tokens: &TokenFile) -> Value {
+    let mut config = oauth_config(tokens);
+    config["quotaStatusUrl"] = json!(STATUS_URL);
+    config
+}
+
+#[test]
+fn a_gated_profile_needs_an_open_status_row() {
+    let tokens = TokenFile::new(both_tokens());
+    // Gated and closed: skip to secondary.
+    let transport = status_rows(json!([
+        {"name": "primary", "gated": true, "open": false},
+        {"name": "secondary", "gated": false, "open": true},
+    ]));
+    let plugin = plugin_with(status_config(&tokens), transport.clone());
+    let (env, _) = send(&plugin, claude_request("oauth-tools-medium", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-medium");
+    assert_eq!(transport.calls(), 1);
+    assert!(
+        env.logs()
+            .iter()
+            .any(|entry| entry.message.contains("skipped=[primary:gated]"))
+    );
+
+    // Gated with `open` missing: skipped too.
+    let plugin = plugin_with(
+        status_config(&tokens),
+        status_rows(json!([{"name": "primary", "gated": true}])),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-medium", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-medium");
+
+    // Gated and open: used.
+    let plugin = plugin_with(
+        status_config(&tokens),
+        status_rows(json!([{"name": "primary", "gated": true, "open": true}])),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-medium", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-medium");
+    assert!(header_of(&env, "x-agw-claude-primary-auth").is_some());
+
+    // An uncapped profile the endpoint reports closed is skipped.
+    let plugin = plugin_with(
+        status_config(&tokens),
+        status_rows(json!([{"name": "primary", "gated": false, "open": false}])),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-medium", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-medium");
+
+    // A gated pin that is closed is refused.
+    let plugin = plugin_with(
+        status_config(&tokens),
+        status_rows(json!([{"name": "primary", "gated": true, "open": false}])),
+    );
+    let action = block_on(
+        TestEnvironment::new().run_request(&plugin, claude_request("pin-claude-primary", &[])),
+    )
+    .unwrap();
+    assert_unavailable(action);
+}
+
+#[test]
+fn a_profile_capped_in_the_token_file_fails_safe_without_status() {
+    let tokens = TokenFile::new(json!({
+        "primary": {"accessToken": PRIMARY_TOKEN, "expiresAt": hour_from_now(), "gated": true},
+        "secondary": token(SECONDARY_TOKEN),
+    }));
+    // No status URL at all.
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-high");
+
+    // The poll fails.
+    let plugin = plugin_with(
+        status_config(&tokens),
+        MockTransport::new(Reply::Fail("down")),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-high");
+    let action = block_on(
+        TestEnvironment::new().run_request(&plugin, claude_request("pin-claude-primary", &[])),
+    )
+    .unwrap();
+    assert_unavailable(action);
+
+    // The status row disagrees (reports it uncapped): not trusted.
+    let plugin = plugin_with(
+        status_config(&tokens),
+        status_rows(json!([{"name": "primary", "gated": false, "open": true}])),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-high");
+
+    // The status row proves it open.
+    let plugin = plugin_with(
+        status_config(&tokens),
+        status_rows(json!([{"name": "primary", "gated": true, "open": true}])),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-high");
+}
+
+#[test]
+fn an_uncapped_profile_is_used_when_the_poll_fails() {
+    let tokens = TokenFile::new(both_tokens());
+    let plugin = plugin_with(
+        status_config(&tokens),
+        MockTransport::new(Reply::Fail("down")),
+    );
+    let (env, _) = send(&plugin, claude_request("pin-claude-primary", &[]));
+    assert_eq!(model_of(&env), "pin-claude-primary");
+    assert!(header_of(&env, "x-agw-claude-primary-auth").is_some());
+}
+
+#[test]
+fn the_status_poll_is_shared_and_cached_without_model_profiles() {
+    let tokens = TokenFile::new(both_tokens());
+    let transport = status_rows(json!([]));
+    let plugin = plugin_with(status_config(&tokens), transport.clone());
+    for _ in 0..3 {
+        send(&plugin, claude_request("oauth-tools-low", &[]));
+    }
+    assert_eq!(transport.calls(), 1);
+    // Non-OAuth models do not poll.
+    let transport = status_rows(json!([]));
+    let plugin = plugin_with(status_config(&tokens), transport.clone());
+    send(&plugin, claude_request("vertex-opus", &[]));
+    assert_eq!(transport.calls(), 0);
+}
+
+#[test]
+fn routed_claude_requests_with_client_auth_get_injected() {
+    let tokens = TokenFile::new(both_tokens());
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, state) = send(
+        &plugin,
+        claude_request("claude-sonnet-5-5[1m]", &[CLIENT_AUTH]),
+    );
+    assert_eq!(model_of(&env), "oauth-tools-medium");
+    assert_eq!(state.tier, Some(Tier::Medium));
+    assert_eq!(
+        header_of(&env, "x-agw-claude-primary-auth"),
+        Some(format!("Bearer {PRIMARY_TOKEN}"))
+    );
+    assert_eq!(header_of(&env, "authorization"), None);
+
+    // With the primary out, the rewritten tier model moves on again.
+    tokens.write(json!({"secondary": token(SECONDARY_TOKEN)}));
+    let (env, state) = send(&plugin, claude_request("claude-opus-5-5", &[CLIENT_AUTH]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-high");
+    assert_eq!(state.model.as_deref(), Some("oauth-tools-secondary-high"));
+    assert_eq!(env.request_headers().get(TIER_HEADER).unwrap(), "high");
+}
+
+#[test]
+fn the_token_file_is_reloaded_and_a_bad_write_keeps_the_last_tokens() {
+    let tokens = TokenFile::new(json!({"primary": token(PRIMARY_TOKEN)}));
+    let plugin = plugin_with(
+        oauth_config(&tokens),
+        MockTransport::new(Reply::Fail("unused")),
+    );
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-high");
+
+    // A half-written file is ignored and does not leak content into logs.
+    std::fs::write(
+        &tokens.path,
+        format!("{{\"profiles\": {{\"primary\": \"{PRIMARY_TOKEN}"),
+    )
+    .unwrap();
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-high");
+    assert!(
+        env.logs()
+            .iter()
+            .any(|entry| entry.message.contains("keeping previous tokens"))
+    );
+    assert_no_token_logged(&env);
+
+    // A new file replaces the tokens.
+    tokens.write(json!({"secondary": token(SECONDARY_TOKEN)}));
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "oauth-tools-secondary-high");
+
+    // A missing file means no tokens.
+    std::fs::remove_file(&tokens.path).unwrap();
+    let (env, _) = send(&plugin, claude_request("oauth-tools-high", &[]));
+    assert_eq!(model_of(&env), "tools-high");
+}
+
+#[test]
+fn token_entries_never_print_their_token() {
+    let parsed = oauth::parse_tokens(
+        json!({"profiles": {"primary": token(PRIMARY_TOKEN)}})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    let debug = format!("{parsed:?}");
+    assert!(!debug.contains(PRIMARY_TOKEN));
+    assert!(debug.contains("<redacted>"));
+    let error =
+        oauth::parse_tokens(format!("{{\"profiles\": \"{PRIMARY_TOKEN}").as_bytes()).unwrap_err();
+    assert!(!error.contains(PRIMARY_TOKEN));
+}

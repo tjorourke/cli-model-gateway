@@ -554,7 +554,7 @@ describe('agentgateway configs', () => {
     }
     for (const name of LOCAL_MODELS) assert.match(text, new RegExp(`- name: ${name}$`, 'm'), name);
     for (const tier of ['super-high', 'high', 'medium', 'low', 'grok']) assert.match(text, new RegExp(`- name: ${tier}$`, 'm'), tier);
-    assert.equal(text.match(/- model: /g).length, 51, '25 base targets plus 26 tool and pin targets');
+    assert.equal(text.match(/- model: /g).length, 60, '25 base targets plus 35 tool, secondary and pin targets');
     // grok-web stays: last in every tier, and the only target of the grok alias.
     assert.deepEqual(targets(NO_OPENROUTER, 'high'), ['gemini-carbon', 'claude-primary-opus', 'claude-secondary-opus', 'codex-astra', 'vertex-opus', 'grok-web-expert']);
     assert.deepEqual(targets(NO_OPENROUTER, 'medium'), ['gemini-neon', 'claude-primary-sonnet', 'claude-secondary-sonnet', 'codex-astra', 'vertex-sonnet', 'grok-web-expert']);
@@ -566,7 +566,7 @@ describe('agentgateway configs', () => {
     assert.deepEqual(priorities(NO_OPENROUTER, 'low'), [0, 1, 2, 3, 4, 5, 7]);
     // The full config still has them.
     assert.match(code(FULL), /provider: openrouter/);
-    assert.equal(code(FULL).match(/- model: /g).length, 72);
+    assert.equal(code(FULL).match(/- model: /g).length, 86);
     assert.deepEqual(targets(FULL, 'pin-gcp'), ['vertex-sonnet']);
     assert.deepEqual(targets(FULL, 'pin-gcp-gemini'), ['vertex-gemini-flash']);
     assert.deepEqual(targets(FULL, 'pin-or'), ['or-medium']);

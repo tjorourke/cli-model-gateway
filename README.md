@@ -31,8 +31,8 @@ The supplied config is for Solo Enterprise for agentgateway. I run the gateway i
 | `grok-web/` | `grok-web` CLI, which drives grok.com the same way. |
 | `agentgateway/` | Gateway configs, `docker-compose.yml` and `scripts/run-agentgateway.sh`. |
 | `plugins/subscription-router/` | Native Rust plugin and Dockerfile for the Linux build. |
-| `launchd/` | LaunchAgent templates for the bridge and for agentgateway. |
-| `scripts/` | `install-macos.sh`, which renders, installs and restarts the LaunchAgents, `deploy-orbstack.sh` and `smoke-test.sh`. |
+| `launchd/` | LaunchAgent templates for the bridge, agentgateway and the Claude token sync. |
+| `scripts/` | `install-macos.sh`, which renders, installs and restarts the LaunchAgents, `deploy-orbstack.sh`, `smoke-test.sh`, `sync-claude-oauth-tokens.mjs` and `verify-native-cli.py`. |
 | `env.example`, `claude-profiles.example.json` | Samples for the two files that live in `~/.config/agentgateway`. |
 
 The checkout can live in any directory. The LaunchAgents, the run script and the `gemini-web` and `grok-web` launchers all run the code in the checkout that `scripts/install-macos.sh` was run from.
@@ -200,7 +200,7 @@ Requirements: Node.js 20 or later (`/opt/homebrew/bin/node`, or failing that the
    scripts/install-macos.sh
    ```
 
-For a native installation, rerun `scripts/install-macos.sh` after pulling changes. It checks Node.js and the agentgateway binary, runs `npm ci --omit=dev` in `gemini-web` and `grok-web` where `node_modules` is missing, renders both plist templates for your home directory and this checkout, lints the results with `plutil -lint`, writes them to `~/Library/LaunchAgents/<label>.plist`, restarts both agents, stops the `gemini-web` and `grok-web` daemons so that they reload their code, and sets `~/.gemini-web-cli` and `~/.grok-web-cli` to mode 0700 with 0600 files (inside `~/.grok-web-cli/profile`, the browser profile, only the directory itself is touched). It does not read or print secrets.
+For a native installation, rerun `scripts/install-macos.sh` after pulling changes. It checks Node.js and the agentgateway binary, runs `npm ci --omit=dev` in `gemini-web` and `grok-web` where `node_modules` is missing, renders the plist templates for your home directory and this checkout, lints the results with `plutil -lint`, writes them to `~/Library/LaunchAgents/<label>.plist`, restarts the agents, stops and removes the retired `local.subscription-model-gateway.injector` agent if it is installed, stops the `gemini-web` and `grok-web` daemons so that they reload their code, and sets `~/.gemini-web-cli` and `~/.grok-web-cli` to mode 0700 with 0600 files (inside `~/.grok-web-cli/profile`, the browser profile, only the directory itself is touched). It does not read or print secrets.
 
 The files in `launchd/` are templates with the placeholders `__HOME__`, `__REPO_DIR__`, `__NODE_BIN__` and `__NODE_DIR__`, which the install script replaces (escaped for XML) with your home directory, the checkout root and the Node.js path it found. If you move the checkout, run the script again. `scripts/install-macos.sh --render-only <dir>` only writes the rendered plists to `<dir>` and lints them, without installing anything.
 
@@ -222,7 +222,7 @@ scripts/deploy-orbstack.sh
 
 The script renders `~/.config/agentgateway/run/container.yaml`, builds the Linux plugin for the Docker engine's architecture with Buildx and installs it in `~/.config/agentgateway/plugins/`. It uses [agentgateway/docker-compose.yml](agentgateway/docker-compose.yml) to validate the config, recreate the gateway and check `http://127.0.0.1:18790/v1/models`. Compose mounts the config directory at `/gateway/.config/agentgateway` and the plugin directory read-only at `/plugins`.
 
-Run `scripts/deploy-orbstack.sh` again after changing the gateway config, plugin or env file. The macOS installer tries to start both LaunchAgents. To switch back, stop the container first, run `launchctl enable "$gateway"` in the same shell and rerun `scripts/install-macos.sh`.
+Run `scripts/deploy-orbstack.sh` again after changing the gateway config, plugin or env file. The macOS installer tries to start all its LaunchAgents. To switch back, stop the container first, run `launchctl enable "$gateway"` in the same shell and rerun `scripts/install-macos.sh`.
 
 ## Env file
 
@@ -258,8 +258,9 @@ They can be set in the env file or in the environment of `run-agentgateway.sh`. 
 | --- | --- | --- |
 | `local.subscription-model-gateway.bridge` | the bridge on `127.0.0.1:18780` | `~/Library/Logs/cli-openai-bridge.log` |
 | `local.subscription-model-gateway.agentgateway` | `run-agentgateway.sh` | `~/Library/Logs/agentgateway-cli.log` |
+| `local.subscription-model-gateway.token-sync` | `scripts/sync-claude-oauth-tokens.mjs` every 300 seconds | `~/Library/Logs/claude-oauth-token-sync.log` |
 
-Both start at login and are restarted if they exit. The repository holds them as `launchd/<label>.plist.template`, and `scripts/install-macos.sh` renders, installs and restarts them. The bridge agent runs `cli-openai-bridge/src/server.js` from this repository with `GEMINI_WEB_BIN` set to `gemini-web/gemini-web.sh` and `GROK_WEB_BIN` set to `grok-web/grok-web.sh`, so neither depends on what `~/.local/bin` links to.
+The bridge and agentgateway start at login and are restarted if they exit. The token sync runs at login and then every five minutes. It copies each Claude profile's OAuth token into `~/.config/agentgateway/claude-oauth-tokens.json` (mode 0600) for the subscription-router plugin, and has no server or port (see [native CLI gateway setup](docs/native-cli-gateway.md)). The repository holds them as `launchd/<label>.plist.template`, and `scripts/install-macos.sh` renders, installs and restarts them. The bridge agent runs `cli-openai-bridge/src/server.js` from this repository with `GEMINI_WEB_BIN` set to `gemini-web/gemini-web.sh` and `GROK_WEB_BIN` set to `grok-web/grok-web.sh`, so neither depends on what `~/.local/bin` links to.
 
 To stop one: `launchctl bootout gui/$(id -u)/<label>`.
 
@@ -396,7 +397,8 @@ llm:
         plugin: '__PLUGIN_SO__'
         order: early
         config:
-          maxBodyBytes: 2097152
+          # A body over the limit is not inspected, so it gets no OAuth token.
+          maxBodyBytes: 33554432
           quotaStatusUrl: http://__BRIDGE_HOST__:18780/claude/profiles/status
           quotaTtlSeconds: 30
           quotaFile: __HOME__/.config/agentgateway/quota-state.json
@@ -420,6 +422,21 @@ llm:
             high: oauth-tools-high
             medium: oauth-tools-medium
             low: oauth-tools-low
+          # Native OAuth for the gw-claude-* accounts. scripts/sync-claude-oauth-tokens.mjs
+          # keeps the token file current on the host.
+          oauthTokensFile: __HOME__/.config/agentgateway/claude-oauth-tokens.json
+          oauthProfiles:
+            primary: x-agw-claude-primary-auth
+            secondary: x-agw-claude-secondary-auth
+          oauthTierOrder: [primary, secondary]
+          oauthPinModels:
+            pin-claude-primary: primary
+            pin-claude-secondary: secondary
+          oauthSecondaryTierModels:
+            super-high: oauth-tools-secondary-super-high
+            high: oauth-tools-secondary-high
+            medium: oauth-tools-secondary-medium
+            low: oauth-tools-secondary-low
     # END subscription-router
     retry:
       attempts: 15
@@ -452,6 +469,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: gemini-neon
       visibility: internal
@@ -467,6 +486,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: gemini-hydrogen
       visibility: internal
@@ -482,6 +503,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI -------------------------------------
     - name: claude-opus
@@ -498,6 +521,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-sonnet
       visibility: internal
@@ -513,6 +538,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-fable
       visibility: internal
@@ -528,6 +555,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI, profile "primary" -------------------------
     - name: claude-primary-opus
@@ -544,6 +573,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-primary-sonnet
       visibility: internal
@@ -559,6 +590,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-primary-fable
       visibility: internal
@@ -574,6 +607,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Claude CLI, profile "secondary" -------------------------
     - name: claude-secondary-opus
@@ -590,6 +625,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-secondary-sonnet
       visibility: internal
@@ -605,6 +642,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: claude-secondary-fable
       visibility: internal
@@ -620,6 +659,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: Codex CLI --------------------------------------
     - name: codex-astra
@@ -636,6 +677,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- cli-openai-bridge: grok-web (grok.com), last failover priority ------
     - name: grok-web-expert
@@ -652,6 +695,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: grok-web-fast
       visibility: internal
@@ -667,6 +712,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- Anthropic native OAuth / API-key passthrough (tool-capable) -------
     # No apiKey is configured: agentgateway forwards the client's own Claude
@@ -676,33 +723,45 @@ llm:
       provider: anthropic
       params:
         model: claude-fable-5-2
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: anthropic-oauth-opus
       visibility: internal
       provider: anthropic
       params:
         model: claude-opus-5-5
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: anthropic-oauth-sonnet
       visibility: internal
       provider: anthropic
       params:
         model: claude-sonnet-5-5
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: anthropic-oauth-haiku
       visibility: internal
       provider: anthropic
       params:
         model: claude-haiku-4-5
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
-    # Gateway-owned Claude accounts: claude-oauth-injector adds each profile's token.
     # --- Gateway-owned Claude accounts (native /v1/messages, tool-capable) -----
+    # Direct to api.anthropic.com. The plugin puts each usable profile's token in an
+    # internal header; requestTransformation turns this model's one into authorization.
     - name: gw-claude-primary-fable
       visibility: internal
       provider: anthropic
       params:
         model: claude-fable-5-2
-        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      requestTransformation:
+        set:
+          authorization: 'request.headers["x-agw-claude-primary-auth"]'
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -714,7 +773,10 @@ llm:
       provider: anthropic
       params:
         model: claude-opus-5-5
-        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      requestTransformation:
+        set:
+          authorization: 'request.headers["x-agw-claude-primary-auth"]'
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -726,7 +788,10 @@ llm:
       provider: anthropic
       params:
         model: claude-sonnet-5-5
-        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      requestTransformation:
+        set:
+          authorization: 'request.headers["x-agw-claude-primary-auth"]'
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -738,7 +803,10 @@ llm:
       provider: anthropic
       params:
         model: claude-haiku-4-5
-        baseUrl: http://__BRIDGE_HOST__:18782/primary/v1
+      requestTransformation:
+        set:
+          authorization: 'request.headers["x-agw-claude-primary-auth"]'
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -750,7 +818,10 @@ llm:
       provider: anthropic
       params:
         model: claude-fable-5-2
-        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      requestTransformation:
+        set:
+          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -762,7 +833,10 @@ llm:
       provider: anthropic
       params:
         model: claude-opus-5-5
-        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      requestTransformation:
+        set:
+          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -774,7 +848,10 @@ llm:
       provider: anthropic
       params:
         model: claude-sonnet-5-5
-        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      requestTransformation:
+        set:
+          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -786,7 +863,10 @@ llm:
       provider: anthropic
       params:
         model: claude-haiku-4-5
-        baseUrl: http://__BRIDGE_HOST__:18782/secondary/v1
+      requestTransformation:
+        set:
+          authorization: 'request.headers["x-agw-claude-secondary-auth"]'
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -811,6 +891,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: vertex-sonnet
       visibility: internal
@@ -827,6 +909,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: vertex-haiku
       visibility: internal
@@ -843,6 +927,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # Gemini on Vertex (publisher prefix google/), kept only when VERTEX_GEMINI_PROJECT
     # is set.
@@ -861,6 +947,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- OpenRouter overflow (internal, after the CLIs and Vertex, before grok-web) --
     - name: or-high
@@ -874,6 +962,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: or-medium
       visibility: internal
@@ -886,6 +976,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: or-low
       visibility: internal
@@ -898,6 +990,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # OpenRouter steps of super-high: Claude Fable, then Gemini.
     - name: or-super-high-fable
@@ -911,6 +1005,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     - name: or-super-high-gemini
       visibility: internal
@@ -923,6 +1019,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # Second target of the public "grok" virtual model, behind grok-web-expert.
     - name: or-grok
@@ -936,6 +1034,8 @@ llm:
         eviction:
           duration: 900s
           consecutiveFailures: 1
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
     # --- OpenRouter model requestable directly -----------------------------
     - name: image
@@ -944,6 +1044,8 @@ llm:
       params:
         model: google/gemini-nano-banana-3
         apiKey: "$OPENROUTER_API_KEY"
+      requestHeaders:
+        remove: [x-agw-claude-primary-auth, x-agw-claude-secondary-auth]
 
   # Tier aliases and the grok alias. Virtual model names are what clients request;
   # failover targets are concrete llm.models entries, lower priority first. Change the
@@ -1098,6 +1200,56 @@ llm:
             - model: or-low
               priority: 4
 
+    # The same chains without the primary account, used when it is unusable.
+    - name: oauth-tools-secondary-super-high
+      routing:
+        failover:
+          targets:
+            - model: gw-claude-secondary-fable
+              priority: 0
+            - model: vertex-opus
+              priority: 1
+            - model: or-super-high-fable
+              priority: 2
+            - model: or-super-high-gemini
+              priority: 3
+
+    - name: oauth-tools-secondary-high
+      routing:
+        failover:
+          targets:
+            - model: gw-claude-secondary-opus
+              priority: 0
+            - model: vertex-opus
+              priority: 1
+            - model: or-high
+              priority: 2
+
+    - name: oauth-tools-secondary-medium
+      routing:
+        failover:
+          targets:
+            - model: gw-claude-secondary-sonnet
+              priority: 0
+            - model: vertex-sonnet
+              priority: 1
+            - model: or-medium
+              priority: 2
+
+    - name: oauth-tools-secondary-low
+      routing:
+        failover:
+          targets:
+            - model: gw-claude-secondary-haiku
+              priority: 0
+            - model: vertex-haiku
+              priority: 1
+            - model: vertex-gemini-flash
+              priority: 2
+            - model: or-low
+              priority: 3
+
+    # Pins use one account and answer 503 when it is unusable.
     - name: pin-claude-primary
       routing:
         failover:
@@ -1235,7 +1387,7 @@ The plugin can route tool requests to `oauth-tools-<tier>` when it recognizes An
 
 ### Claude Code setup
 
-Use [native CLI gateway setup](docs/native-cli-gateway.md) for Claude Code, OpenCode and Codex. Select `oauth-tools-medium` explicitly for Claude Code so even a request with no tools stays on the API path. The gateway tries the primary account, the secondary account, then configured API fallbacks. The host injector replaces client authentication. The older `anthropic-oauth-*` passthrough models are outside this chain.
+Use [native CLI gateway setup](docs/native-cli-gateway.md) for Claude Code, OpenCode and Codex. Select `oauth-tools-medium` explicitly for Claude Code so even a request with no tools stays on the API path. The gateway tries the primary account, the secondary account, then configured API fallbacks. The subscription-router plugin replaces client authentication with the account tokens that the host token sync timer keeps current. The older `anthropic-oauth-*` passthrough models are outside this chain.
 
 To use the MCP hub from Claude Code:
 
