@@ -8,7 +8,6 @@ The supplied config is for Solo Enterprise for agentgateway. I run the gateway i
 
 - [Setup guide for macOS](docs/setup.md)
 - [Routing Vertex AI through a corporate gateway](docs/vertex-corporate-gateway.md)
-- [agent-loop: one front door to claude, codex and opencode](docs/agent-loop.md)
 - [Native CLI gateway: claude, opencode and codex through one endpoint, with gateway-owned Claude accounts](docs/native-cli-gateway.md)
 - [Rendered native config example](agentgateway/agentgateway.rendered.example.yaml)
 - [Claude profiles example](claude-profiles.example.json)
