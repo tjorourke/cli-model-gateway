@@ -95,7 +95,7 @@ In `~/.config/agentgateway/env`, uncomment and set `VERTEX_CLAUDE_PROJECT` and `
 
 ### Option A: native macOS
 
-The native gateway runs stock Solo Enterprise for agentgateway with the same config as the container. `auto` and `claude-auto` need a build with adaptive routing (`routing.auto`), such as PR #9787.
+The native gateway runs stock Solo Enterprise for agentgateway with the same config as the container. `auto` and `claude-auto` need Solo Enterprise for agentgateway with adaptive routing (`routing.auto`).
 
 ```sh
 scripts/install-macos.sh

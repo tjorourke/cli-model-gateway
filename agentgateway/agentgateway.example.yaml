@@ -638,7 +638,7 @@ llm:
             - model: or-grok
               priority: 1
 
-    # Adaptive routing (ent_auto_router, Solo Enterprise for agentgateway PR #9787).
+    # Adaptive routing (ent_auto_router, Solo Enterprise for agentgateway).
     # routing.auto currently has to target concrete llm.models entries: a target that
     # is itself a virtual model, such as a failover tier, is rejected by validation
     # ("virtual model target <name> does not match any llm.models entry"). So these

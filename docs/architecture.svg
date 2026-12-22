@@ -18,7 +18,7 @@
 <rect x="61" y="302" width="344" height="132" rx="14" fill="white" stroke="none" stroke-width="2"/>
 <text x="233" y="343" font-size="23" fill="#132d46" font-weight="bold">Adaptive routing</text>
 <text x="233" y="381" font-size="21" fill="#415971">auto and claude-auto</text>
-<text x="233" y="410" font-size="21" fill="#415971">routing.auto (PR #9787)</text>
+<text x="233" y="410" font-size="21" fill="#415971">routing.auto</text>
 <rect x="428" y="302" width="344" height="132" rx="14" fill="white" stroke="none" stroke-width="2"/>
 <text x="600" y="343" font-size="23" fill="#132d46" font-weight="bold">Anthropic passthrough</text>
 <text x="600" y="381" font-size="21" fill="#415971">Claude Code sends its own login</text>

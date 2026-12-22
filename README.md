@@ -2,7 +2,7 @@
 
 My scripts use my Gemini, Claude, Codex and Grok subscriptions through one OpenAI-compatible endpoint on my Mac. The bridge runs the CLIs with their existing logins. I can change which account gets tried first, cap a second account and choose whether to pay per token through Vertex AI or OpenRouter if a CLI fails.
 
-The supplied config is for stock Solo Enterprise for agentgateway, with no custom plugin. I run the gateway in OrbStack, and it can also run directly on macOS. The `auto` and `claude-auto` models use the adaptive routing (`routing.auto`) from Solo Enterprise for agentgateway PR #9787. Open-source agentgateway can use the same [bridge endpoints](cli-openai-bridge/README.md) with its own config.
+The supplied config is for stock Solo Enterprise for agentgateway, with no custom plugin. I run the gateway in OrbStack, and it can also run directly on macOS. The `auto` and `claude-auto` models use the adaptive routing (`routing.auto`) in Solo Enterprise for agentgateway. Open-source agentgateway can use the same [bridge endpoints](cli-openai-bridge/README.md) with its own config.
 
 ## Documentation
 
@@ -54,14 +54,14 @@ If Codex also fails, the remaining targets are Vertex AI and OpenRouter when con
 
 ## Adaptive routing with auto and claude-auto
 
-`auto` and `claude-auto` are virtual models with `routing.auto`, the adaptive routing in Solo Enterprise for agentgateway PR #9787. The gateway scores the prompt, picks one of the listed models, and keeps a session on the model it picked. The Routing and Savings pages in the Enterprise UI of that build show what was chosen.
+`auto` and `claude-auto` are virtual models with `routing.auto`, the adaptive routing in Solo Enterprise for agentgateway. The gateway scores the prompt, picks one of the listed models, and keeps a session on the model it picked. The Routing and Savings pages in the Enterprise UI show what was chosen.
 
 | Model | For | Models, cheapest to most capable |
 | --- | --- | --- |
 | `auto` | kagent, bots and other clients that do not send Anthropic credentials | `gemini-hydrogen`, `gemini-neon`, `claude-primary-opus` (all through `cli-openai-bridge`) |
 | `claude-auto` | Claude Code, over the Anthropic passthrough | `anthropic-oauth-haiku`, `anthropic-oauth-sonnet`, `anthropic-oauth-opus` |
 
-`routing.auto` currently has to target concrete `llm.models` entries. In PR #9787 a target that is itself a virtual model, such as a failover tier, fails validation with `virtual model target <name> does not match any llm.models entry`. So `auto` and `claude-auto` choose between single models and do not fail over on their own. Ask for `low`, `medium`, `high` or `oauth-tools-<tier>` when you want failover.
+`routing.auto` currently has to target concrete `llm.models` entries. A target that is itself a virtual model, such as a failover tier, fails validation with `virtual model target <name> does not match any llm.models entry`. So `auto` and `claude-auto` choose between single models and do not fail over on their own. Ask for `low`, `medium`, `high` or `oauth-tools-<tier>` when you want failover.
 
 ## agent-launcher
 
@@ -914,7 +914,7 @@ llm:
             - model: or-grok
               priority: 1
 
-    # Adaptive routing (ent_auto_router, Solo Enterprise for agentgateway PR #9787).
+    # Adaptive routing (ent_auto_router, Solo Enterprise for agentgateway).
     # routing.auto currently has to target concrete llm.models entries: a target that
     # is itself a virtual model, such as a failover tier, is rejected by validation
     # ("virtual model target <name> does not match any llm.models entry"). So these

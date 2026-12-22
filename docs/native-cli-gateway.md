@@ -24,7 +24,7 @@ kagent    --> /v1/chat/completions --> auto --> gemini-hydrogen / gemini-neon / 
 - **Claude Code sends its own login.** The `anthropic-oauth-*` models and the `claude-haiku-*`, `claude-sonnet-*`, `claude-opus-*` and `claude-fable-*` wildcard models are `provider: anthropic` models with no `apiKey`. agentgateway forwards the client's `Authorization` header, so the Claude subscription login of the account in Claude Code's config directory reaches `api.anthropic.com`. The gateway stores no Claude token.
 - **Failover is agentgateway's own.** A 429 or 5xx evicts a target and the retry policy moves the request to the next priority. The `oauth-tools-<tier>` chains start at `anthropic-oauth-<model>` and continue with Vertex AI and OpenRouter when they are configured.
 - **Account choice stays on the client.** Each laptop runs Claude Code with the account it is signed in to. `agent-launcher` tries the signed-in Claude profiles in turn, most headroom first, and moves to codex or opencode when every Claude profile fails.
-- **Adaptive routing.** `auto` and `claude-auto` use the adaptive routing (`routing.auto`) from Solo Enterprise for agentgateway PR #9787, which picks a model from the list by how hard the prompt is and keeps a session on the same model. `auto` moves between `gemini-hydrogen`, `gemini-neon` and `claude-primary-opus`, which are served by the bridge. `claude-auto` moves between `anthropic-oauth-haiku`, `anthropic-oauth-sonnet` and `anthropic-oauth-opus`.
+- **Adaptive routing.** `auto` and `claude-auto` use the adaptive routing (`routing.auto`) in Solo Enterprise for agentgateway, which picks a model from the list by how hard the prompt is and keeps a session on the same model. `auto` moves between `gemini-hydrogen`, `gemini-neon` and `claude-primary-opus`, which are served by the bridge. `claude-auto` moves between `anthropic-oauth-haiku`, `anthropic-oauth-sonnet` and `anthropic-oauth-opus`.
 
 ## Components
 
@@ -129,17 +129,17 @@ docker logs --since 2m subscription-model-gateway-agentgateway-1 2>&1 | grep -E 
 
 ## Observe
 
-- **Enterprise UI**: `<ui-url>/ui/` (Analytics and Logs, plus the Routing and Savings pages in the PR #9787 build). Filter by model, provider or user agent (`claude-cli`, `opencode`, `codex_exec`).
+- **Enterprise UI**: `<ui-url>/ui/` (Analytics and Logs, plus the Routing and Savings pages). Filter by model, provider or user agent (`claude-cli`, `opencode`, `codex_exec`).
 - **Prometheus**: `curl -s localhost:15020/metrics | grep agentgateway_gen_ai_client_token_usage_sum`, labelled by `gen_ai_system` (provider), model and token type. `agentgateway_gen_ai_client_cost_usd_total` has the cost.
 - **Request log database**: `sqlite3 ~/.config/agentgateway/data.db "select started_at, http_status, gen_ai_provider_name, gen_ai_request_model, input_tokens, output_tokens, user_agent_name from request_logs order by started_at desc limit 20"`.
 - **Traces** (when the optional tracing stack is configured): Jaeger at `http://localhost:16686`, service `agentgateway`. Span tags include `agw.ai.original_model`, `gen_ai.provider.name`, `gen_ai.request.model` and the token counts.
 
 ## Limits
 
-- `routing.auto` currently has to target concrete `llm.models` entries. In PR #9787 a target that is itself a virtual model, such as a failover tier, fails validation with `virtual model target <name> does not match any llm.models entry`. So `auto` and `claude-auto` choose between single models and do not fail over on their own. Ask for `low`, `medium`, `high` or `oauth-tools-<tier>` when you want failover.
+- `routing.auto` currently has to target concrete `llm.models` entries. A target that is itself a virtual model, such as a failover tier, fails validation with `virtual model target <name> does not match any llm.models entry`. So `auto` and `claude-auto` choose between single models and do not fail over on their own. Ask for `low`, `medium`, `high` or `oauth-tools-<tier>` when you want failover.
 - Anthropic accepts subscription tokens on requests that come from Claude Code. A hand-built request, or a request translated from another client, can be refused. Keep clients that are not Claude Code on `auto`, the failover tiers, `tools-*` or `responses-*`.
 - The gateway does not check who is calling it. Anyone who can reach it can send requests, and for the passthrough models each caller needs its own Anthropic credential. Keep the listener on a private network or add an authentication policy in front of it.
-- `auto` and `claude-auto` need a Solo Enterprise for agentgateway build that includes `routing.auto` (PR #9787). The released v2026.12.2 build may not have it.
+- `auto` and `claude-auto` need Solo Enterprise for agentgateway with `routing.auto`.
 
 ## Repeatable checks on the gateway host
 
