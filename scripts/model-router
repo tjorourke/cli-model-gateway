@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""model-router: route coding work (plan/implement/review/quick/background/local) to
+agentgateway tiers (with optional OpenRouter fallback) for single-shot reasoning.
+
+Also fronts agent-loop (`model-router agent` / `model-router --agent`), running it
+locally on a Mac or over SSH on the Mac mini.
+
+Zero dependencies (Python 3 stdlib). Never prints or logs API keys.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONFIG_PATH = os.environ.get("MODEL_ROUTER_CONFIG", os.path.expanduser("~/.config/model-router/config.json"))
+USAGE_PATH = os.environ.get("MODEL_ROUTER_USAGE", os.path.expanduser("~/.local/share/model-router/usage.jsonl"))
+VERSION = "1.3.0"
+
+# `model-router agent` hands a prompt to agent-loop, the multi-CLI failover wrapper
+# (opencode/agentgateway -> claude -> codex). On a Mac it runs locally; anywhere
+# else (or for another machine) it goes over SSH with BatchMode=yes.
+AGENT_LOOP_LOCAL_PATHS = [os.path.expanduser("~/.local/bin/agent-loop")]
+AGENT_HOSTS = {
+    "mini": ("MODEL_ROUTER_AGENT_HOST_MINI", None),
+    "home": ("MODEL_ROUTER_AGENT_HOST_HOME", None),
+    "work": ("MODEL_ROUTER_AGENT_HOST_WORK", None),
+}
+AGENT_DEFAULT_HOST = "mini"
+SUBCOMMANDS = ("status", "run", "log", "agent")
+
+# Role -> X-Task-Kind sent with "model": "auto" to agentgateway. The subscription-router
+# plugin maps: plan/review -> super-high, code/implement -> high, edit -> medium,
+# quick/triage -> low. review uses "code" and implement uses "edit" so each role keeps
+# the tier it had before (review high, implement medium).
+DEFAULT_ROLE_TASK_KINDS = {
+    "plan-heavy": "plan", "plan": "plan", "review": "code", "implement": "edit",
+    "quick": "quick", "background": "quick", "triage": "quick", "local": "quick",
+}
+
+
+def die(msg, code=2):
+    print(f"model-router: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        die(f"config not found: {CONFIG_PATH}")
+    except json.JSONDecodeError as e:
+        die(f"config is not valid JSON: {e}")
+
+
+def now_local():
+    return dt.datetime.now().astimezone()
+
+
+def log_usage(entry, meta=None):
+    os.makedirs(os.path.dirname(USAGE_PATH), exist_ok=True)
+    if meta:
+        if meta.get("tier"):
+            entry["router_tier"] = meta["tier"]
+        if meta.get("task_kind"):
+            entry["task_kind"] = meta["task_kind"]
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with open(USAGE_PATH, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        except OSError:
+            pass
+        f.write(line)
+        f.flush()
+        try:
+            fcntl.flock(f, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+def redact(text, secrets):
+    if not text:
+        return text
+    for s in secrets:
+        if s:
+            text = text.replace(s, "[REDACTED]")
+    return text
+
+
+class AttemptError(Exception):
+    def __init__(self, kind, message, status=None, fallback=True):
+        super().__init__(message)
+        self.kind = kind
+        self.status = status
+        self.fallback = fallback
+
+
+def backend_key(bcfg):
+    env = bcfg.get("apiKeyEnv")
+    if not env:
+        return None, None
+    return env, os.environ.get(env)
+
+
+def http_get(url, headers, timeout):
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read()
+
+
+def call_openai(name, bcfg, model, messages, max_tokens, timeout, extra_headers=None, meta=None):
+    env, key = backend_key(bcfg)
+    if env and not key:
+        raise AttemptError("config", f"{name}: ${env} is not set in this shell")
+    headers = {"Content-Type": "application/json"}
+    headers.update(bcfg.get("headers") or {})
+    if extra_headers:
+        headers.update(extra_headers)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    body = {"model": model, "messages": messages}
+    if max_tokens:
+        body["max_tokens"] = int(max_tokens)
+    req = urllib.request.Request(bcfg["chatUrl"], data=json.dumps(body).encode(), headers=headers, method="POST")
+    secrets = [key] if key else []
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            status = r.status
+            if meta is not None:
+                meta["status"] = status
+                tier = r.headers.get("x-subscription-router-tier")
+                if tier:
+                    meta["tier"] = tier
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode("utf-8", "replace")[:500]
+        except Exception:
+            detail = ""
+        detail = redact(detail, secrets)
+        code = e.code
+        # Fallback on rate limits, server errors, auth/credit problems (401/402/403).
+        fb = code in (401, 402, 403, 408, 429) or code >= 500
+        raise AttemptError("http", f"{name}: HTTP {code} {detail}".strip(), status=code, fallback=fb)
+    except (socket.timeout, TimeoutError):
+        raise AttemptError("timeout", f"{name}: timed out after {timeout}s")
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, (socket.timeout, TimeoutError)) or "timed out" in str(reason).lower():
+            raise AttemptError("timeout", f"{name}: timed out after {timeout}s")
+        raise AttemptError("network", f"{name}: network error: {redact(str(reason), secrets)}")
+    except (ConnectionError, OSError) as e:
+        raise AttemptError("network", f"{name}: network error: {redact(str(e), secrets)}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise AttemptError("http", f"{name}: non-JSON response (HTTP {status})", status=status)
+    if isinstance(data, dict) and data.get("error"):
+        err = data["error"]
+        code = err.get("code") if isinstance(err, dict) else None
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        try:
+            code = int(code)
+        except (TypeError, ValueError):
+            code = None
+        fb = code is None or code in (401, 402, 403, 408, 429) or code >= 500
+        raise AttemptError("http", f"{name}: provider error {code or ''} {redact(str(msg), secrets)}".strip(), status=code, fallback=fb)
+    choices = data.get("choices") or []
+    msg = (choices[0].get("message") or {}) if choices else {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    if not content:
+        content = msg.get("reasoning") or msg.get("reasoning_content") or ""
+    if not content:
+        raise AttemptError("empty", f"{name}: empty response from {model}")
+    return content, data.get("usage") or {}, data.get("model") or model
+
+
+def build_user_content(prompt, files, stdin_text):
+    parts = []
+    if prompt:
+        parts.append(prompt)
+    for path in files or []:
+        try:
+            with open(path, "r", errors="replace") as f:
+                txt = f.read()
+        except OSError as e:
+            die(f"cannot read --file {path}: {e}")
+        parts.append(f"===== FILE: {path} =====\n{txt}\n===== END FILE: {path} =====")
+    if stdin_text:
+        parts.append(f"===== STDIN =====\n{stdin_text}\n===== END STDIN =====")
+    return "\n\n".join(parts)
+
+
+def resolve_chain(cfg, role, backend, model, free_only):
+    """Return (chain, forced). chain is a list of {backend, model}."""
+    roles = cfg["roles"]
+    backends = cfg["backends"]
+    if role not in roles:
+        die(f"unknown role '{role}'. Roles: {', '.join(roles)}")
+    base = [dict(x) for x in roles[role]]
+    forced = bool(backend or model)
+
+    if backend:
+        if backend not in backends:
+            die(f"unknown backend '{backend}'. Backends: {', '.join(backends)}")
+        if free_only and not backends[backend].get("free"):
+            die(f"--free-only conflicts with --backend {backend} (not a free/local backend)")
+        m = model or next((x["model"] for x in base if x["backend"] == backend), None)
+        if not m:
+            m = next((x["model"] for r in roles.values() for x in r if x["backend"] == backend), None)
+        if not m:
+            die(f"no model configured for backend '{backend}'; pass --model")
+        return [{"backend": backend, "model": m}], True
+
+    if free_only:
+        chain = [x for x in base if backends.get(x["backend"], {}).get("free")]
+        if not chain:
+            for n, b in backends.items():
+                if not b.get("free"):
+                    continue
+                m = next((x["model"] for r in roles.values() for x in r if x["backend"] == n), None)
+                if m:
+                    chain.append({"backend": n, "model": m})
+        if model:
+            chain = [dict(chain[0], model=model)] if chain else []
+        if not chain:
+            die("no free/local backend available for --free-only")
+        return chain, forced
+
+    if model:
+        # --model alone: force the first backend in the role's burn order with that model, no fallback.
+        return [{"backend": base[0]["backend"], "model": model}], True
+    return base, False
+
+
+def cmd_run(args):
+    cfg = load_config()
+    stdin_text = ""
+    if not sys.stdin.isatty():
+        try:
+            stdin_text = sys.stdin.read()
+        except Exception:
+            stdin_text = ""
+    prompt = args.prompt or ""
+    if not (prompt.strip() or stdin_text.strip() or args.file):
+        die("no prompt given (pass a prompt, --file, or pipe stdin)")
+    user_content = build_user_content(prompt, args.file, stdin_text)
+    messages = []
+    if args.system:
+        messages.append({"role": "system", "content": args.system})
+    messages.append({"role": "user", "content": user_content})
+
+    chain, forced = resolve_chain(cfg, args.role, args.backend, args.model, args.free_only)
+    # Stock agentgateway uses explicit failover tiers (super-high/high/medium/low) from
+    # config.json per role; only force "model": "auto" if cfg["useAutoModel"] is true
+    # or the caller explicitly passed --model auto. Always forward X-Task-Kind & X-Caller.
+    task_kinds = dict(DEFAULT_ROLE_TASK_KINDS, **(cfg.get("roleTaskKinds") or {}))
+    auto_kind = task_kinds.get(args.role)
+    if cfg.get("useAutoModel") and not args.model and auto_kind:
+        for step in chain:
+            if step["backend"] == "agentgateway":
+                step["auto"] = True
+                break
+    defaults = cfg.get("defaults", {})
+    max_tokens = args.max_tokens or defaults.get("maxTokens", {}).get(args.role, 4096)
+    bot = args.bot or os.environ.get("MODEL_ROUTER_BOT") or "unknown"
+
+    attempts = []
+    for i, step in enumerate(chain):
+        bname, model = step["backend"], step["model"]
+        bcfg = cfg["backends"].get(bname)
+        timeout = args.timeout or defaults.get("timeoutSec", {}).get(bname, 300)
+        t0 = time.monotonic()
+        try:
+            if not bcfg:
+                raise AttemptError("config", f"backend '{bname}' not defined")
+            if bcfg.get("type", "openai") != "openai":
+                raise AttemptError("config", f"{bname}: unsupported backend type {bcfg.get('type')}")
+            extra, meta = {}, {}
+            if bname == "agentgateway":
+                if auto_kind:
+                    extra["X-Task-Kind"] = auto_kind
+                    meta["task_kind"] = auto_kind
+                if args.bot:
+                    extra["X-Caller"] = args.bot
+            if step.get("auto"):
+                model = "auto"
+            if not extra:
+                extra = None
+            content, usage, used_model = call_openai(bname, bcfg, model, messages, max_tokens, timeout, extra, meta)
+            dur = int((time.monotonic() - t0) * 1000)
+            log_usage({
+                "ts": now_local().isoformat(timespec="seconds"), "bot": bot, "role": args.role,
+                "backend": bname, "model": used_model, "prompt_tokens": usage.get("prompt_tokens"),
+                "completion_tokens": usage.get("completion_tokens"), "duration_ms": dur,
+                "status": "ok", "error": None, "forced": forced, "attempt": i + 1,
+            }, meta)
+            if args.json:
+                print(json.dumps({
+                    "backend": bname, "model": used_model, "role": args.role, "content": content,
+                    "usage": usage, "duration_ms": dur, "forced": forced, "fallbacks": attempts,
+                }, ensure_ascii=False, indent=2))
+            else:
+                sys.stdout.write(content if content.endswith("\n") else content + "\n")
+            for a in attempts:
+                print(f"model-router: fallback after {a['backend']}/{a['model']}: {a['error']}", file=sys.stderr)
+            return 0
+        except AttemptError as e:
+            dur = int((time.monotonic() - t0) * 1000)
+            log_usage({
+                "ts": now_local().isoformat(timespec="seconds"), "bot": bot, "role": args.role,
+                "backend": bname, "model": model, "prompt_tokens": None, "completion_tokens": None,
+                "duration_ms": dur, "status": f"error:{e.kind}", "error": str(e)[:500],
+                "forced": forced, "attempt": i + 1,
+            })
+            attempts.append({"backend": bname, "model": model, "error": str(e)})
+            more = i + 1 < len(chain)
+            if forced or not e.fallback or not more:
+                break
+
+    msg = "; ".join(f"{a['backend']}/{a['model']}: {a['error']}" for a in attempts)
+    if forced:
+        msg = f"forced backend/model failed (no fallback by design): {msg}"
+    if args.json:
+        print(json.dumps({"error": msg, "role": args.role, "forced": forced, "attempts": attempts}, ensure_ascii=False, indent=2))
+    else:
+        print(f"model-router: all attempts failed: {msg}", file=sys.stderr)
+    return 1
+
+
+def check_backend(name, bcfg, timeout):
+    headers = dict(bcfg.get("headers") or {})
+    env, key = backend_key(bcfg)
+    if env:
+        if not key:
+            return {"backend": name, "reachable": False, "detail": f"${env} not set"}
+        headers["Authorization"] = f"Bearer {key}"
+    url = bcfg.get("healthUrl") or bcfg.get("chatUrl")
+    t0 = time.monotonic()
+    try:
+        status, raw = http_get(url, headers, timeout)
+        ms = int((time.monotonic() - t0) * 1000)
+        note = ""
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get("data"), list):
+                note = f"{len(data['data'])} models listed"
+            elif isinstance(data, dict) and isinstance(data.get("data"), dict) and "limit_remaining" in data["data"]:
+                lr = data["data"].get("limit_remaining")
+                note = "key valid" + (f", key limit remaining ${lr:.2f}" if isinstance(lr, (int, float)) else "")
+        except Exception:
+            pass
+        return {"backend": name, "reachable": 200 <= status < 300, "http": status, "ms": ms, "detail": note}
+    except urllib.error.HTTPError as e:
+        return {"backend": name, "reachable": False, "http": e.code, "ms": int((time.monotonic() - t0) * 1000),
+                "detail": f"HTTP {e.code}" + (" (key rejected)" if e.code in (401, 403) else "")}
+    except Exception as e:
+        return {"backend": name, "reachable": False, "ms": int((time.monotonic() - t0) * 1000),
+                "detail": redact(str(getattr(e, "reason", e)), [key] if key else [])[:200]}
+
+
+def read_usage():
+    rows = []
+    try:
+        with open(USAGE_PATH) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        rows.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def cmd_status(args):
+    cfg = load_config()
+    timeout = cfg.get("defaults", {}).get("statusTimeoutSec", 5)
+    checks = [check_backend(n, b, timeout) for n, b in cfg["backends"].items()]
+    rows = read_usage()
+    today = now_local().date().isoformat()
+    todays = [r for r in rows if str(r.get("ts", "")).startswith(today)]
+    ok_today = [r for r in todays if r.get("status") == "ok"]
+    by_backend = {}
+    for r in ok_today:
+        by_backend[r.get("backend")] = by_backend.get(r.get("backend"), 0) + 1
+
+    if args.json:
+        print(json.dumps({"version": VERSION, "config": CONFIG_PATH, "usage_log": USAGE_PATH,
+                          "backends": checks, "roles": cfg["roles"],
+                          "today": today, "attempts_today": len(todays), "successful_today": len(ok_today),
+                          "successful_today_by_backend": by_backend}, indent=2))
+        return 0
+    print(f"model-router {VERSION}  config: {CONFIG_PATH}")
+    print("Backends:")
+    for c in checks:
+        state = "UP  " if c["reachable"] else "DOWN"
+        extra = " ".join(x for x in [f"HTTP {c['http']}" if c.get("http") else "", f"{c['ms']} ms" if c.get("ms") is not None else "", c.get("detail", "")] if x)
+        print(f"  {state} {c['backend']:<11} {extra}")
+    print("Roles and burn order:")
+    for role, chain in cfg["roles"].items():
+        print(f"  {role:<11} " + " -> ".join(f"{x['backend']}/{x['model']}" for x in chain))
+    print("  (--free-only keeps only free/local backends; --backend/--model force exactly that, no fallback)")
+    summary = f" ({', '.join(f'{k}: {v}' for k, v in by_backend.items())})" if by_backend else ""
+    print(f"Today ({today}): {len(ok_today)} successful calls, {len(todays)} attempts{summary}")
+    print(f"Usage log: {USAGE_PATH}")
+    if cfg.get("_future_backends_note"):
+        print("Note: " + cfg["_future_backends_note"])
+    return 0
+
+
+def agent_host_target(alias):
+    """(target, env_var_name) for a host alias. target is None when unconfigured."""
+    env_name, default = AGENT_HOSTS[alias]
+    return (os.environ.get(env_name) or default), env_name
+
+
+def local_host_names():
+    names = set()
+    for getter in (socket.gethostname, socket.getfqdn):
+        try:
+            names.add(getter())
+        except Exception:
+            pass
+    out = set()
+    for n in names:
+        n = (n or "").strip().lower().rstrip(".")
+        if not n:
+            continue
+        out.add(n)
+        if n.endswith(".local"):
+            out.add(n[: -len(".local")])
+        out.add(n.split(".")[0])
+    return {n for n in out if n}
+
+
+def agent_runs_here(alias, target):
+    """True when the request should run on this machine rather than over SSH."""
+    if sys.platform != "darwin":
+        return False
+    if alias in (None, "local"):
+        return True
+    names = local_host_names()
+    if alias.lower() in names:
+        return True
+    if not target:
+        return False
+    short = target.split("@")[-1].split(":")[0].lower().rstrip(".").split(".")[0]
+    if len(short) < 4:
+        return False
+    # short local hostname vs tailnet hostname.
+    return any(n == short or n.startswith(short) or short.startswith(n) for n in names)
+
+
+def find_local_agent_loop():
+    for cand in AGENT_LOOP_LOCAL_PATHS:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("agent-loop")
+
+
+def agent_loop_flags(args):
+    """Flags to forward to agent-loop. Anything not given is left at its default."""
+    flags = []
+    if args.workdir:
+        flags += ["--workdir", args.workdir]
+    if args.profile:
+        flags += ["--profile", args.profile]
+    if args.prefer:
+        flags += ["--prefer", args.prefer]
+    if args.dry_run:
+        flags.append("--dry-run")
+    if args.timeout:
+        flags += ["--timeout", str(int(args.timeout))]
+    if args.caller:
+        flags += ["--caller", args.caller]
+    if args.simulate_fail_first:
+        flags.append("--simulate-fail-first")
+    return flags
+
+
+def agent_prompt(args):
+    if args.prompt is not None:
+        return args.prompt
+    if args.prompt_file is not None:
+        try:
+            with open(args.prompt_file, errors="replace") as f:
+                return f.read()
+        except OSError as e:
+            die(f"cannot read --prompt-file {args.prompt_file}: {e}")
+    if not sys.stdin.isatty():
+        try:
+            return sys.stdin.read()
+        except Exception:
+            return ""
+    return ""
+
+
+def agent_remote_command(flags):
+    """sh snippet for the remote side. Every argument is shlex-quoted."""
+    q = " ".join(shlex.quote(f) for f in flags)
+    return (
+        'if [ -x "$HOME/.local/bin/agent-loop" ]; then '
+        f'exec "$HOME/.local/bin/agent-loop" {q}; '
+        'elif command -v agent-loop >/dev/null 2>&1; then '
+        f'exec agent-loop {q}; '
+        'else echo "agent-loop: not installed on $(hostname)" >&2; exit 127; fi'
+    )
+
+
+def run_passthrough(argv, prompt):
+    """Run argv with stdout/stderr inherited, prompt on stdin; return its exit code."""
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE)
+    except FileNotFoundError:
+        print(f"model-router: command not found: {argv[0]}", file=sys.stderr)
+        return 127
+    except OSError as e:
+        print(f"model-router: cannot run {argv[0]}: {e}", file=sys.stderr)
+        return 1
+    try:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(prompt.encode("utf-8", "replace"))
+            except (BrokenPipeError, OSError):
+                pass
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        return proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        return 130
+
+
+def cmd_agent(args):
+    alias = args.host
+    target, env_name = (None, None)
+    if alias and alias != "local":
+        target, env_name = agent_host_target(alias)
+
+    prompt = agent_prompt(args)
+    if not prompt.strip() and not args.dry_run:
+        die("no prompt given (pass --prompt, --prompt-file, or pipe stdin)")
+    flags = agent_loop_flags(args)
+
+    if agent_runs_here(alias, target):
+        binary = find_local_agent_loop()
+        if not binary:
+            die("agent-loop not found (looked in ~/.local/bin and $PATH)")
+        print(f"model-router: agent -> local {binary}", file=sys.stderr)
+        return run_passthrough([binary] + flags, prompt)
+
+    ssh_alias = alias if (alias and alias != "local") else AGENT_DEFAULT_HOST
+    target, env_name = agent_host_target(ssh_alias)
+    if not target:
+        die(f"no host configured for --host {ssh_alias}; set ${env_name} to user@host")
+    ssh = shutil.which("ssh") or "ssh"
+    argv = [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target,
+            agent_remote_command(flags)]
+    print(f"model-router: agent -> ssh {target} (~/.local/bin/agent-loop)", file=sys.stderr)
+    rc = run_passthrough(argv, prompt)
+    if rc == 255:
+        print(
+            f"model-router: ssh to {target} failed (BatchMode=yes, so no password prompt). "
+            f"Check the tailnet and your SSH key, or override with ${env_name}.",
+            file=sys.stderr,
+        )
+    return rc
+
+
+def cmd_log(args):
+    for r in read_usage()[-args.n:]:
+        print(json.dumps(r, ensure_ascii=False))
+    return 0
+
+
+def rewrite_agent_flag(argv):
+    """`model-router --agent ...` is a spelling of `model-router agent ...`."""
+    for i, tok in enumerate(argv):
+        if tok in SUBCOMMANDS or tok == "--":
+            return argv
+        if tok == "--agent":
+            return list(argv[:i]) + ["agent"] + list(argv[i + 1:])
+    return argv
+
+
+def main(argv=None):
+    argv = rewrite_agent_flag(sys.argv[1:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="model-router", description="Route single-shot reasoning to agentgateway failover tiers (with optional OpenRouter fallback).", epilog="`model-router --agent [...]` is accepted as an alias for `model-router agent [...]`.")
+    p.add_argument("--version", action="version", version=VERSION)
+    sub = p.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("status", help="check backends, show roles/burn order and today's calls")
+    s.add_argument("--json", action="store_true")
+
+    r = sub.add_parser("run", help="send a prompt using a role's burn order")
+    r.add_argument("prompt", nargs="?", default="")
+    r.add_argument("--role", required=True, help="plan | implement | review | quick | background | local")
+    r.add_argument("--backend", help="FORCE this backend only (no fallback)")
+    r.add_argument("--model", help="FORCE this model (no fallback); with no --backend uses the role's first backend")
+    r.add_argument("--free-only", action="store_true", help="use only free/local backends (Mac mini)")
+    r.add_argument("--file", action="append", help="attach a file (repeatable)")
+    r.add_argument("--system", help="system prompt")
+    r.add_argument("--bot", help="calling bot name, recorded in the usage log")
+    r.add_argument("--max-tokens", type=int)
+    r.add_argument("--timeout", type=float, help="per-attempt timeout in seconds")
+    r.add_argument("--json", action="store_true", help="print JSON result")
+
+    l = sub.add_parser("log", help="show the last N usage log lines")
+    l.add_argument("-n", type=int, default=20)
+
+    a = sub.add_parser(
+        "agent",
+        help="run a prompt through agent-loop (locally on a Mac, else over SSH)",
+        description="Run a prompt through agent-loop's CLI failover chain "
+                    "(opencode/agentgateway -> claude -> codex). Same as `model-router --agent`.",
+    )
+    a.add_argument("--host", choices=["mini", "home", "work", "local"],
+                   help="target machine; omitted or 'local' means this one on a Mac, else the mini")
+    a.add_argument("--prompt", help="prompt text")
+    a.add_argument("--prompt-file", help="file holding the prompt")
+    a.add_argument("--workdir", help="working directory for agent-loop (a remote path over SSH)")
+    a.add_argument("--profile", choices=["personal", "work"], help="agent-loop CLI order")
+    a.add_argument("--prefer", choices=["opencode", "claude", "codex"], help="try this provider first")
+    a.add_argument("--dry-run", action="store_true", help="show agent-loop's resolved plan and exit")
+    a.add_argument("--timeout", type=int, help="per-provider timeout in seconds")
+    a.add_argument("--caller", help="bot name recorded in agent-loop's runs.jsonl")
+    a.add_argument("--simulate-fail-first", action="store_true",
+                   help="treat the first provider as failed (failover test)")
+
+    args = p.parse_args(argv)
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "run":
+        return cmd_run(args)
+    if args.cmd == "log":
+        return cmd_log(args)
+    if args.cmd == "agent":
+        return cmd_agent(args)
+    p.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
