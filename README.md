@@ -4,9 +4,29 @@ My scripts use my Gemini, Claude, Codex and Grok subscriptions through one OpenA
 
 The supplied config is for Solo Enterprise for agentgateway. I run the gateway in OrbStack for automatic tier selection, quota checks and login alerts. You can also run it directly on macOS without the plugin. Open-source agentgateway can use the same [bridge endpoints](cli-openai-bridge/README.md) with its own config.
 
+The repository also holds [bot-broker](bot-broker/README.md), a job broker that lets bots on separate accounts hand work to each other over REST and MCP. It runs on its own or behind the gateway's [MCP hub](#mcp-gateway).
+
+## What is in this repository
+
+| Path | Contents |
+| --- | --- |
+| [`bot-broker/`](bot-broker/README.md) | Provider-neutral job broker between bot accounts: REST, MCP, `broker-cli` and `broker-ctl`. Successor to grok-broker. |
+| [`grok-broker/`](grok-broker/README.md) | The earlier broker for Grok Bots, kept for existing installs. |
+| `agentgateway/` | Gateway configs, `docker-compose.yml` and `scripts/run-agentgateway.sh`. |
+| [`cli-openai-bridge/`](cli-openai-bridge/README.md) | Node.js bridge that runs each chat completion through a local CLI. No npm dependencies. |
+| [`gemini-web/`](gemini-web/README.md) | `gemini-web` CLI, which drives gemini.google.com with Playwright and a local browser profile. |
+| [`grok-web/`](grok-web/README.md) | `grok-web` CLI, which drives grok.com the same way. |
+| `plugins/subscription-router/` | Native Rust plugin and Dockerfile for the Linux build. |
+| `scripts/` | `agent-loop` (a launcher for `claude`, `codex` and `opencode`), `install-macos.sh`, `deploy-orbstack.sh` and `smoke-test.sh`. |
+| `launchd/` | LaunchAgent templates for the bridge and for agentgateway. The brokers keep their own. |
+| `skills/` | Agent skill for setting up the gateway. |
+| `docs/` | Setup, agent-loop and Vertex AI guides, and diagrams. |
+| `env.example`, `claude-profiles.example.json` | Samples for two files that live in `~/.config/agentgateway`. |
+
 ## Documentation
 
 - [Setup guide for macOS](docs/setup.md)
+- [bot-broker: jobs between bot accounts, and its MCP tools](bot-broker/README.md)
 - [Routing Vertex AI through a corporate gateway](docs/vertex-corporate-gateway.md)
 - [agent-loop: one front door to claude, codex and opencode](docs/agent-loop.md)
 - [Rendered native config example](agentgateway/agentgateway.rendered.example.yaml)
@@ -23,18 +43,6 @@ The supplied config is for Solo Enterprise for agentgateway. I run the gateway i
 - **Fail-closed usage gating.** A Claude profile with a usage cap is checked through the CLI's `get_usage` request, which uses no tokens. At the cap, on overage, or without a fresh reading the bridge answers 503 at once, so the request moves to the next target and the account is not run past its limit.
 - **Timeout hierarchy.** The web CLIs time out after 100 seconds and the bridge stops them after 120. The bridge stops `claude` and `codex` after 180 seconds without output (`BRIDGE_IDLE_TIMEOUT_MS`), and every stdout or stderr chunk resets that timer, with a hard cap of 840 seconds (`BRIDGE_MAX_TIMEOUT_MS`). The gateway allows 870 seconds per attempt and 900 seconds for the whole request.
 - **Zero-cost catalogue.** `costs-local-zero.json` overlays the built-in cost catalogue and prices the CLI-backed models at 0, because they run on subscriptions.
-
-| Directory | Contents |
-| --- | --- |
-| `cli-openai-bridge/` | Node.js bridge that runs each chat completion through a local CLI. No npm dependencies. |
-| `gemini-web/` | `gemini-web` CLI, which drives gemini.google.com with Playwright and a local browser profile. |
-| `grok-web/` | `grok-web` CLI, which drives grok.com the same way. |
-| [`grok-broker/`](grok-broker/README.md) | Job broker between Grok Bots on separate accounts, over REST and MCP. |
-| `agentgateway/` | Gateway configs, `docker-compose.yml` and `scripts/run-agentgateway.sh`. |
-| `plugins/subscription-router/` | Native Rust plugin and Dockerfile for the Linux build. |
-| `launchd/` | LaunchAgent templates for the bridge and for agentgateway. |
-| `scripts/` | `install-macos.sh`, which renders, installs and restarts the LaunchAgents, `deploy-orbstack.sh` and `smoke-test.sh`. |
-| `env.example`, `claude-profiles.example.json` | Samples for the two files that live in `~/.config/agentgateway`. |
 
 The checkout can live in any directory. The LaunchAgents, the run script and the `gemini-web` and `grok-web` launchers all run the code in the checkout that `scripts/install-macos.sh` was run from.
 
@@ -172,6 +180,10 @@ For an alerter, `grok-web` keeps `~/.grok-web-cli/auth-state.json` (mode 0600, w
 
 ## Setup on macOS
 
+The gateway and bridge are installed with the steps below. [agent-loop](#agent-loop) and [bot-broker](#install-bot-broker) are installed separately and only if you want them.
+
+### Gateway and bridge
+
 Requirements: Node.js 20 or later (`/opt/homebrew/bin/node`, or failing that the first `node` on your `PATH`, set `NODE_BIN` to choose another), Google Chrome, and the `claude` and `codex` CLIs signed in.
 
 1. Install `gemini-web` and sign in once. The launcher is linked, not copied, so it always runs the code in this repository:
@@ -208,6 +220,50 @@ The files in `launchd/` are templates with the placeholders `__HOME__`, `__REPO_
 The agentgateway configs use `__HOME__` and `__REPO_DIR__` in the same way. On each native start `run-agentgateway.sh` takes the `agentgateway.yaml` (or `agentgateway.no-openrouter.yaml`) in its parent directory, replaces the placeholders, fills in or removes the Vertex models (the placeholders `__VERTEX_CLAUDE_PROJECT__`, `__VERTEX_GEMINI_PROJECT__` and `__VERTEX_REGION__`), writes the result to `~/.config/agentgateway/run/agentgateway.runtime.yaml` (mode 0600, in a 0700 directory) and starts agentgateway with that file. Set `AGENTGATEWAY_CONFIG` to use a different source config, which is rendered the same way, or `AGENTGATEWAY_BIN` to use a different binary. `gemini-web.sh` and `grok-web.sh` run the `bin/gemini-web.js` and `bin/grok-web.js` beside them.
 
 If you installed an earlier version of this repository, its two agents had personal labels of the form `com.<name>.cli-openai-bridge` and `com.<name>.agentgateway-cli`. The install script boots those out and removes their plists from `~/Library/LaunchAgents`, so that the old and new agents do not both bind the same ports.
+
+### agent-loop
+
+Requirements: Python 3, any of `claude`, `codex` and `opencode` signed in, and the gateway running for the `opencode` step.
+
+```sh
+mkdir -p ~/.local/bin
+cp scripts/agent-loop ~/.local/bin/agent-loop
+chmod +x ~/.local/bin/agent-loop
+agent-loop tiers
+```
+
+See [docs/agent-loop.md](docs/agent-loop.md) for options.
+
+### Install bot-broker
+
+Requirements: Python 3 (standard library only), and Tailscale if other machines need to reach it. The LaunchAgent is for macOS. If you already run grok-broker, read [Moving from grok-broker](bot-broker/README.md#moving-from-grok-broker) first.
+
+1. Create the accounts and link the commands:
+
+   ```sh
+   cd bot-broker
+   bin/broker-ctl init
+   mkdir -p ~/.local/bin
+   ln -sfn "$PWD/bin/broker-cli" ~/.local/bin/broker-cli
+   ln -sfn "$PWD/bin/broker-ctl" ~/.local/bin/broker-ctl
+   ln -sfn "$PWD/mcp_stdio.py" ~/.local/bin/bot-broker-mcp-stdio
+   ```
+
+   `init` creates the `personal` and `work` accounts and a gateway discovery credential. Tokens are written to `~/.local/share/bot-broker/tokens.local` (mode 0600).
+
+2. Start it on `127.0.0.1:18797`, either with `python3 server.py` or with the [LaunchAgent](bot-broker/README.md#launchagent).
+
+3. Add a route for each direction you want to send in. Sends are refused until a route exists. See [Routes and webhooks](bot-broker/README.md#routes-and-webhooks).
+
+4. On each client, set the URL and that account's token. `broker-cli` is a single file with no dependencies, so it can be copied to another machine.
+
+   ```sh
+   export BOT_BROKER_URL=https://your-host.tailnet.ts.net:10000   # or http://127.0.0.1:18797 on the same Mac
+   read -rs BOT_BROKER_TOKEN; export BOT_BROKER_TOKEN              # paste the token
+   broker-cli inbox
+   ```
+
+5. Connect MCP clients as described in [bot-broker over MCP](#bot-broker-over-mcp).
 
 ### Running the gateway in OrbStack
 
@@ -1118,6 +1174,89 @@ tailscale serve --bg --https=8450 http://127.0.0.1:18792
 
 Clients then connect to `https://<your-tailnet-host>:8450/mcp`. Like the proxy and the UI, this port has no authentication of its own, so restrict it with Tailscale grants or ACLs.
 
+### bot-broker over MCP
+
+MCP clients can reach [bot-broker](bot-broker/README.md) in two ways. The examples use `your-host.tailnet.ts.net` for your own host name.
+
+| URL | Path | Tool names |
+| --- | --- | --- |
+| `https://your-host.tailnet.ts.net:8450/mcp` | the federated hub on this gateway | `bot-broker_broker_*` |
+| `https://your-host.tailnet.ts.net:10000/mcp` | a dedicated listener straight to the broker on 18797 | `broker_*` |
+
+Both need your account token in `X-Broker-Token`.
+
+#### Federated hub on 8450
+
+1. Write the discovery credential to a file the gateway can read, without displaying it:
+
+   ```sh
+   (umask 077; sed -n 's/^gateway_discovery=//p' ~/.local/share/bot-broker/tokens.local \
+     | tr -d '\n' > ~/.config/agentgateway/bot-broker-discovery.key)
+   ```
+
+2. Add this to `~/.config/agentgateway/mcp-targets.yaml`, keeping any targets already there. This version is for the gateway in OrbStack:
+
+   ```yaml
+       - name: bot-broker
+         mcp:
+           host: http://host.docker.internal:18797/mcp
+         policies:
+           backendAuth:
+             key:
+               file: /gateway/.config/agentgateway/bot-broker-discovery.key
+   ```
+
+   For a gateway running directly on macOS, use `http://127.0.0.1:18797/mcp` as the host and `<your-home>/.config/agentgateway/bot-broker-discovery.key` as the file.
+
+3. Re-render and restart the gateway (`scripts/deploy-orbstack.sh` for OrbStack, `scripts/install-macos.sh` for native), then share the hub:
+
+   ```sh
+   tailscale serve --bg --https=8450 http://127.0.0.1:18792
+   ```
+
+The hub offers seven tools:
+
+| Tool | Purpose |
+| --- | --- |
+| `bot-broker_broker_send` | Send a job over a configured route. |
+| `bot-broker_broker_reply` | Receiver only. Complete, fail or ask for approval. |
+| `bot-broker_broker_approve` | Sender only. Approve or reject a waiting plan. |
+| `bot-broker_broker_status` | Read one of your jobs. |
+| `bot-broker_broker_inbox` | List your incoming and outgoing jobs. |
+| `bot-broker_broker_approvals` | List jobs waiting for approval. |
+| `bot-broker_broker_health` | Health check. |
+
+agentgateway adds the `bot-broker_` prefix when the hub has more than one target. With bot-broker as the only target the names are `broker_*`.
+
+The gateway replaces `Authorization` with the discovery credential, so a bearer token does not survive this path: send `X-Broker-Token`. The discovery credential allows `initialize`, `ping` and `tools/list` only. Every tool call needs a valid account token.
+
+#### Dedicated listener on 10000
+
+```sh
+tailscale serve --bg --https=10000 http://127.0.0.1:18797
+```
+
+This listener does not pass through agentgateway. For a bot outside your tailnet, use `tailscale funnel` in place of `tailscale serve`, which publishes the broker to the internet without rate limiting.
+
+#### Client configuration
+
+For Claude Code, using the token read into `BOT_BROKER_TOKEN` as above:
+
+```sh
+claude mcp add --transport http --scope user bot-broker https://your-host.tailnet.ts.net:10000/mcp \
+  --header "X-Broker-Token: $BOT_BROKER_TOKEN"
+```
+
+To use the hub, replace the URL with `https://your-host.tailnet.ts.net:8450/mcp`. Claude Code stores the header value in its own config file.
+
+For clients that only start local processes, use the stdio wrapper:
+
+```json
+{"mcpServers": {"bot-broker": {
+  "command": "/path/to/bot-broker-mcp-stdio",
+  "env": {"BOT_BROKER_URL": "http://127.0.0.1:18797", "BOT_BROKER_TOKEN": "<account token>"}}}}
+```
+
 ## Tailscale serve
 
 Expose the proxy and the UI to your tailnet over HTTPS, without opening either to the public internet:
@@ -1141,6 +1280,8 @@ node --test cli-openai-bridge/test/*.test.js
 node --test gemini-web/test/*.test.js
 node --test grok-web/test/*.test.js
 python3 -m unittest discover -s scripts -p 'test_*.py'
+(cd bot-broker && python3 -m unittest discover -s tests)
+(cd grok-broker && python3 -m unittest discover -s tests)
 ```
 
 No test suite calls the real CLIs or a real browser session, and none needs port 18780 to be free.
