@@ -1,0 +1,7 @@
+__pycache__/
+*.db*
+tokens.local
+config.json
+*.signing-secret
+*.key
+*.log

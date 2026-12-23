@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""grok-broker client. Uses GROK_BROKER_URL and GROK_BROKER_TOKEN."""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def main():
+    p = argparse.ArgumentParser(prog="broker-cli")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("health")
+    s = sub.add_parser("send")
+    for name in ("--to", "--bot", "--subject"):
+        s.add_argument(name, required=True)
+    s.add_argument("--body", default="")
+    s.add_argument("--body-file", help="'-' for stdin")
+    s.add_argument("--classification", default="public")
+    s.add_argument("--reply-to-bot", default="")
+    s.add_argument("--idempotency-key", default="")
+    s.add_argument("--metadata", default="{}", help="JSON object")
+    r = sub.add_parser("reply")
+    r.add_argument("job_id")
+    r.add_argument("--status", default="completed")
+    r.add_argument("--summary", default="")
+    r.add_argument("--body", default="")
+    r.add_argument("--body-file")
+    r.add_argument("--plan", default="")
+    r.add_argument("--artifacts", default="[]", help="JSON array")
+    r.add_argument("--classification", default="public")
+    a = sub.add_parser("approve")
+    a.add_argument("job_id")
+    a.add_argument("decision", choices=["approve", "reject"])
+    a.add_argument("--note", default="")
+    t = sub.add_parser("status")
+    t.add_argument("job_id")
+    i = sub.add_parser("inbox")
+    i.add_argument("--status", default="")
+    i.add_argument("--limit", type=int, default=20)
+    args = p.parse_args()
+
+    base = os.environ.get("GROK_BROKER_URL", "").rstrip("/")
+    token = os.environ.get("GROK_BROKER_TOKEN", "")
+    if not base:
+        sys.exit("GROK_BROKER_URL is not set")
+    if args.cmd != "health" and not token:
+        sys.exit("GROK_BROKER_TOKEN is not set")
+
+    def body_of():
+        if args.body_file == "-":
+            return sys.stdin.read()
+        if args.body_file:
+            with open(args.body_file) as fh:
+                return fh.read()
+        return args.body
+
+    data = None
+    try:
+        if args.cmd == "health":
+            path = "/healthz"
+        elif args.cmd == "send":
+            path = "/api/v1/send"
+            data = {"to_account": args.to, "target_bot": args.bot, "subject": args.subject, "body": body_of(),
+                    "classification": args.classification, "reply_to_bot": args.reply_to_bot,
+                    "idempotency_key": args.idempotency_key, "metadata": json.loads(args.metadata)}
+        elif args.cmd == "reply":
+            path = "/api/v1/reply"
+            data = {"job_id": args.job_id, "status": args.status, "summary": args.summary, "body": body_of(),
+                    "plan": args.plan, "artifacts": json.loads(args.artifacts),
+                    "classification": args.classification}
+        elif args.cmd == "approve":
+            path = "/api/v1/approve"
+            data = {"job_id": args.job_id, "decision": args.decision, "note": args.note}
+        elif args.cmd == "status":
+            path = "/api/v1/status/" + urllib.parse.quote(args.job_id, safe="")
+        else:
+            path = "/api/v1/inbox?" + urllib.parse.urlencode({"status": args.status, "limit": args.limit})
+    except ValueError as exc:
+        sys.exit(f"invalid JSON argument: {exc}")
+
+    headers = {"Content-Type": "application/json", "User-Agent": "broker-cli"}
+    if token and args.cmd != "health":
+        headers["X-Broker-Token"] = token
+    req = urllib.request.Request(base + path, headers=headers,
+                                 data=None if data is None else json.dumps(data).encode())
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as res:
+            print(json.dumps(json.load(res), indent=2))
+    except urllib.error.HTTPError as exc:
+        sys.exit(f"HTTP {exc.code}: {exc.read().decode(errors='replace')[:500]}")
+    except urllib.error.URLError as exc:
+        sys.exit(f"request failed: {exc.reason}")
+
+
+if __name__ == "__main__":
+    main()
