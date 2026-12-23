@@ -36,7 +36,7 @@ class StdioTests(test_broker.Base):
                               rpc("tools/call", 3, name="broker_inbox", arguments={})], self.tok["work"])
         self.assertEqual([m["id"] for m in out], [1, 2, 3])
         self.assertEqual(out[0]["result"]["serverInfo"]["name"], "bot-broker")
-        self.assertEqual(len(out[1]["result"]["tools"]), 7)
+        self.assertEqual(len(out[1]["result"]["tools"]), 10)
         self.assertEqual(json.loads(out[2]["result"]["content"][0]["text"])["account"], "work")
 
     def test_legacy_env_names(self):

@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """bot-broker client. Uses BOT_BROKER_URL and BOT_BROKER_TOKEN (GROK_BROKER_* still accepted)."""
 import argparse
+import hashlib
 import json
+import mimetypes
 import os
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+MAX_FILE = 25 * 1024 * 1024
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -27,6 +33,7 @@ def main():
     s.add_argument("--reply-to-bot", default="")
     s.add_argument("--idempotency-key", default="")
     s.add_argument("--metadata", default="{}", help="JSON object")
+    s.add_argument("--attach", action="append", default=[], metavar="FILE_ID", help="repeatable")
     r = sub.add_parser("reply")
     r.add_argument("job_id")
     r.add_argument("--status", default="completed")
@@ -37,6 +44,18 @@ def main():
     r.add_argument("--artifacts", default="[]", help="JSON array")
     r.add_argument("--classification", default="public")
     r.add_argument("--approval-ttl-seconds", type=int, help="with --status waiting_approval")
+    r.add_argument("--attach", action="append", default=[], metavar="FILE_ID", help="repeatable")
+    u = sub.add_parser("upload")
+    u.add_argument("path")
+    u.add_argument("--to", required=True)
+    u.add_argument("--classification", default="public", choices=["public", "internal"])
+    u.add_argument("--ttl", type=int, help="seconds; default 24h")
+    u.add_argument("--keep", action="store_true", help="do not delete after the recipient downloads")
+    g = sub.add_parser("download")
+    g.add_argument("file_id")
+    g.add_argument("-o", "--output", required=True)
+    x = sub.add_parser("delete")
+    x.add_argument("file_id")
     a = sub.add_parser("approve")
     a.add_argument("job_id")
     a.add_argument("decision", nargs="?", choices=["approve", "reject", "dismiss"])
@@ -78,6 +97,9 @@ def main():
         return args.body
 
     data = None
+    raw = None
+    method = None
+    content_type = "application/json"
     try:
         if args.cmd == "health":
             path = "/healthz"
@@ -86,6 +108,8 @@ def main():
             data = {"to_account": args.to, "target_bot": args.bot, "subject": args.subject, "body": body_of(),
                     "classification": args.classification, "reply_to_bot": args.reply_to_bot,
                     "idempotency_key": args.idempotency_key, "metadata": json.loads(args.metadata)}
+            if args.attach:
+                data["attachments"] = args.attach
         elif args.cmd == "reply":
             path = "/api/v1/reply"
             data = {"job_id": args.job_id, "status": args.status, "summary": args.summary, "body": body_of(),
@@ -93,6 +117,26 @@ def main():
                     "classification": args.classification}
             if args.approval_ttl_seconds is not None:
                 data["approval_ttl_seconds"] = args.approval_ttl_seconds
+            if args.attach:
+                data["attachments"] = args.attach
+        elif args.cmd == "upload":
+            try:
+                with open(args.path, "rb") as fh:
+                    raw = fh.read(MAX_FILE + 1)
+            except OSError as exc:
+                sys.exit(f"cannot read {args.path}: {exc.strerror}")
+            if len(raw) > MAX_FILE:
+                sys.exit(f"file exceeds {MAX_FILE} bytes")
+            query = {"to_account": args.to, "filename": os.path.basename(args.path),
+                     "classification": args.classification,
+                     "delete_after_download": "false" if args.keep else "true"}
+            if args.ttl is not None:
+                query["ttl_seconds"] = args.ttl
+            path = "/api/v1/files?" + urllib.parse.urlencode(query)
+            content_type = mimetypes.guess_type(args.path)[0] or "application/octet-stream"
+        elif args.cmd in ("download", "delete"):
+            path = "/api/v1/files/" + urllib.parse.quote(args.file_id, safe="")
+            method = "DELETE" if args.cmd == "delete" else None
         elif args.cmd in ("approve", "dismiss"):
             path = "/api/v1/approve"
             data = {"job_id": args.job_id, "decision": args.decision, "note": args.note,
@@ -106,18 +150,46 @@ def main():
     except ValueError as exc:
         sys.exit(f"invalid JSON argument: {exc}")
 
-    headers = {"Content-Type": "application/json", "User-Agent": "broker-cli"}
+    headers = {"Content-Type": content_type, "User-Agent": "broker-cli"}
     if token and args.cmd != "health":
         headers["X-Broker-Token"] = token
-    req = urllib.request.Request(base + path, headers=headers,
-                                 data=None if data is None else json.dumps(data).encode())
+    req = urllib.request.Request(base + path, headers=headers, method=method,
+                                 data=raw if data is None else json.dumps(data).encode())
+    partial = None
+    if args.cmd == "download":
+        # Prove the destination is writable first: fetching may delete the file on the broker.
+        if os.path.isdir(args.output):
+            sys.exit(f"{args.output} is a directory")
+        try:
+            fd, partial = tempfile.mkstemp(prefix=".broker-", dir=os.path.dirname(os.path.abspath(args.output)))
+        except OSError as exc:
+            sys.exit(f"cannot write {args.output}: {exc.strerror}")
+        os.close(fd)
     try:
-        with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as res:
-            print(json.dumps(json.load(res), indent=2))
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=120) as res:
+            if args.cmd == "download":
+                content = res.read()
+                digest = hashlib.sha256(content).hexdigest()
+                if digest != res.headers.get("X-Broker-File-SHA256", digest):
+                    sys.exit("download failed: SHA-256 mismatch")
+                with open(partial, "wb") as fh:
+                    fh.write(content)
+                os.replace(partial, args.output)
+                print(json.dumps({"file_id": args.file_id, "path": args.output, "size_bytes": len(content),
+                                  "sha256": digest,
+                                  "deleted_on_broker": res.headers.get("X-Broker-File-Deleted") == "true"}, indent=2))
+            else:
+                result = json.load(res)
+                if args.cmd == "upload":
+                    print(f"file_id: {result['file_id']}", file=sys.stderr)
+                print(json.dumps(result, indent=2))
     except urllib.error.HTTPError as exc:
         sys.exit(f"HTTP {exc.code}: {exc.read().decode(errors='replace')[:500]}")
     except urllib.error.URLError as exc:
         sys.exit(f"request failed: {exc.reason}")
+    finally:
+        if partial and os.path.exists(partial):
+            os.unlink(partial)
 
 
 if __name__ == "__main__":

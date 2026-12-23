@@ -112,7 +112,7 @@ class AuthTests(Base):
 
     def test_discovery_key_lists_but_cannot_act(self):
         h = {"Authorization": "Bearer " + self.disc}
-        self.assertEqual(len(self.rpc("tools/list", who=None, headers=h)[1]["result"]["tools"]), 7)
+        self.assertEqual(len(self.rpc("tools/list", who=None, headers=h)[1]["result"]["tools"]), 10)
         for name in ("broker_inbox", "broker_health", "broker_send"):
             r = self.rpc("tools/call", {"name": name, "arguments": {}}, None, h)[1]["result"]
             self.assertTrue(r["isError"])
@@ -143,7 +143,8 @@ class MCPTests(Base):
         self.assertEqual(self.rpc("ping")[1]["result"], {})
         self.assertEqual([t["name"] for t in self.rpc("tools/list")[1]["result"]["tools"]],
                          ["broker_send", "broker_reply", "broker_approve", "broker_status",
-                          "broker_inbox", "broker_approvals", "broker_health"])
+                          "broker_inbox", "broker_approvals", "broker_health",
+                          "broker_upload_file", "broker_get_file", "broker_delete_file"])
         self.assertEqual(self.rpc("bogus")[1]["error"]["code"], -32601)
 
     def test_tools(self):

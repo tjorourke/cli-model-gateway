@@ -235,6 +235,8 @@ Requirements: Python 3 (standard library only), and Tailscale if other machines 
 
 5. Connect MCP clients as described in [bot-broker over MCP](#bot-broker-over-mcp).
 
+Accounts can also pass files to each other (`broker-cli upload`, then `--attach` on a send or reply). By default a file is deleted once the receiver has downloaded it. See [Files](bot-broker/README.md#files).
+
 ### Running the gateway in OrbStack
 
 After the initial macOS setup, start OrbStack and run these commands from the checkout. Leave the bridge LaunchAgent running. The two gateways share ports and the same SQLite database, so stop the native gateway first and disable it at login.
@@ -1255,7 +1257,7 @@ Both need your account token in `X-Broker-Token`.
    tailscale serve --bg --https=8450 http://127.0.0.1:18792
    ```
 
-The hub offers seven tools:
+The hub offers ten tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -1266,6 +1268,9 @@ The hub offers seven tools:
 | `bot-broker_broker_inbox` | List your incoming and outgoing jobs. |
 | `bot-broker_broker_approvals` | List jobs waiting for approval. |
 | `bot-broker_broker_health` | Health check. |
+| `bot-broker_broker_upload_file` | Upload a file (25 MiB max) for another account. |
+| `bot-broker_broker_get_file` | File metadata; small images come back inline. |
+| `bot-broker_broker_delete_file` | Delete a file you sent or received. |
 
 agentgateway adds the `bot-broker_` prefix when the hub has more than one target. With bot-broker as the only target the names are `broker_*`.
 
