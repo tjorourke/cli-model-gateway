@@ -29,6 +29,7 @@ The supplied config is for Solo Enterprise for agentgateway. I run the gateway i
 | `cli-openai-bridge/` | Node.js bridge that runs each chat completion through a local CLI. No npm dependencies. |
 | `gemini-web/` | `gemini-web` CLI, which drives gemini.google.com with Playwright and a local browser profile. |
 | `grok-web/` | `grok-web` CLI, which drives grok.com the same way. |
+| [`grok-broker/`](grok-broker/README.md) | Job broker between Grok Bots on separate accounts, over REST and MCP. |
 | `agentgateway/` | Gateway configs, `docker-compose.yml` and `scripts/run-agentgateway.sh`. |
 | `plugins/subscription-router/` | Native Rust plugin and Dockerfile for the Linux build. |
 | `launchd/` | LaunchAgent templates for the bridge and for agentgateway. |

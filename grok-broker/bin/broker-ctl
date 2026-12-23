@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Local administration for grok-broker. Never prints token or secret values."""
+import argparse
+import json
+import os
+import secrets
+import sys
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+import server  # noqa: E402
+
+
+def new_account(broker, name, tokens):
+    tokens[name] = "gb_" + secrets.token_urlsafe(32)
+    server.write_tokens(broker.dir, tokens)
+    broker.set_account(name, tokens[name])
+
+
+def cmd_init(broker, _):
+    tokens = server.read_tokens(broker.dir)
+    existing = {a["name"] for a in broker.accounts()}
+    for name in ("personal", "work"):
+        if name not in existing:
+            new_account(broker, name, tokens)
+    config = server.load_config(broker.dir)
+    config.setdefault("bind", "127.0.0.1")
+    config.setdefault("port", 18797)
+    config.setdefault("job_ttl_seconds", 7 * 86400)
+    if "gateway_discovery" not in tokens:
+        tokens["gateway_discovery"] = "gbd_" + secrets.token_urlsafe(32)
+        server.write_tokens(broker.dir, tokens)
+    config["discovery_key_sha256"] = server.sha256(tokens["gateway_discovery"])
+    server.write_private(os.path.join(broker.dir, "config.json"), json.dumps(config, indent=2) + "\n")
+    print(f"initialised {broker.dir}; tokens are in {broker.dir}/tokens.local")
+
+
+def cmd_account(broker, args):
+    if args.action == "list":
+        for a in broker.accounts():
+            print(a["name"])
+        return
+    exists = args.name in {a["name"] for a in broker.accounts()}
+    if args.action == "add" and (exists or args.name == "gateway_discovery"
+                                 or not args.name.replace("-", "").replace("_", "").isalnum()):
+        sys.exit("account exists or name is invalid")
+    if args.action == "rotate" and not exists:
+        sys.exit("no such account")
+    new_account(broker, args.name, server.read_tokens(broker.dir))
+    print(f"{args.action}: {args.name}; new token written to {broker.dir}/tokens.local")
+
+
+def cmd_route(broker, args):
+    if args.action == "list":
+        with broker.db() as db:
+            for r in db.execute("SELECT * FROM routes ORDER BY from_account, to_account, target_bot"):
+                print(f"{r['from_account']} -> {r['to_account']}/{r['target_bot']} max={r['max_classification']} "
+                      f"webhook={'set' if r['webhook_url'] else 'none'} "
+                      f"auth_header={r['webhook_auth_header'] or 'none'}")
+        return
+    if not (args.source and args.to and args.bot):
+        sys.exit("--from, --to and --bot are required")
+    key = (args.source, args.to, args.bot)
+    if args.action == "delete":
+        with broker.db() as db:
+            n = db.execute("DELETE FROM routes WHERE from_account=? AND to_account=? AND target_bot=?", key).rowcount
+        print(f"deleted {n} route(s)")
+    elif args.action == "signing-secret":
+        if not args.out:
+            sys.exit("--out FILE is required")
+        with broker.db() as db:
+            row = broker.route(db, *key)
+        if not row:
+            sys.exit("no such route")
+        server.write_private(os.path.abspath(args.out), row["signing_secret"] + "\n")
+        print(f"signing secret written to {args.out} (mode 0600)")
+    else:
+        secret = ""
+        if args.secret_file:
+            with open(args.secret_file) as fh:
+                secret = fh.read().strip()
+        elif args.secret_env:
+            secret = os.environ.get(args.secret_env, "").strip()
+            if not secret:
+                sys.exit("secret environment variable is empty")
+        url = args.url
+        if args.url_env:
+            url = os.environ.get(args.url_env, "").strip()
+            if not url:
+                sys.exit("URL environment variable is empty")
+        broker.set_route(*key, webhook_url=url, webhook_auth_header=args.auth_header,
+                         webhook_secret=secret, max_classification=args.max_classification)
+        print(f"route set: {args.source} -> {args.to}/{args.bot}")
+
+
+def cmd_jobs(broker, args):
+    with broker.db() as db:
+        broker.expire(db)
+        for r in db.execute("SELECT * FROM jobs WHERE (?='' OR status=?) ORDER BY created_at DESC LIMIT ?",
+                            (args.status, args.status, args.limit)):
+            print(f"{r['id']} {r['status']:<16} {r['from_account']}->{r['to_account']}/{r['target_bot']} "
+                  f"{r['classification']} {r['last_error']}")
+
+
+def cmd_smoke(broker, args):
+    config = server.load_config(broker.dir)
+    base = args.url or f"http://127.0.0.1:{config.get('port', 18797)}"
+    tokens = server.read_tokens(broker.dir)
+    failures = []
+
+    def call(path, who=None, data=None):
+        headers = {"Content-Type": "application/json"}
+        if who:
+            headers["X-Broker-Token"] = tokens[who]
+        req = urllib.request.Request(base + path, headers=headers,
+                                     data=None if data is None else json.dumps(data).encode())
+        try:
+            with urllib.request.urlopen(req, timeout=20) as res:
+                return res.status, json.loads(res.read() or b"null")
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+
+    def check(label, ok):
+        print(f"{'PASS' if ok else 'FAIL'} {label}")
+        if not ok:
+            failures.append(label)
+
+    bot = "smoke-" + secrets.token_hex(4)
+    ids = []
+    try:
+        broker.set_route("personal", "work", bot)
+        broker.set_route("work", "personal", bot)
+        check("healthz 200", call("/healthz")[0] == 200)
+        check("inbox without token 401", call("/api/v1/inbox")[0] == 401)
+        check("mcp without token 401", call("/mcp", data={"jsonrpc": "2.0", "id": 1, "method": "ping"})[0] == 401)
+        check("inbox with token 200", call("/api/v1/inbox", "personal")[0] == 200)
+        msg = {"to_account": "work", "target_bot": bot, "subject": "smoke", "body": "smoke",
+               "classification": "internal"}
+        code, job = call("/api/v1/send", "personal", msg)
+        check("personal->work internal allowed", code == 200)
+        ids.append(job["job_id"])
+        check("personal->work confidential 403",
+              call("/api/v1/send", "personal", {**msg, "classification": "confidential"})[0] == 403)
+        check("work->personal internal 403",
+              call("/api/v1/send", "work", {**msg, "to_account": "personal"})[0] == 403)
+        code, r = call("/api/v1/reply", "work", {"job_id": ids[0], "status": "waiting_approval", "plan": "p"})
+        check("waiting_approval", code == 200 and r["status"] == "waiting_approval")
+        code, r = call("/api/v1/approve", "personal", {"job_id": ids[0], "decision": "approve"})
+        check("approved", code == 200 and r["status"] == "approved")
+        code, r = call("/api/v1/reply", "work", {"job_id": ids[0], "status": "completed", "summary": "ok"})
+        check("completed", code == 200 and r["status"] == "completed")
+        code, r = call("/api/v1/status/" + ids[0], "personal")
+        check("status shows untrusted_origin", code == 200 and r["untrusted_origin"]["untrusted"] is True)
+    finally:
+        with broker.db() as db:
+            db.execute("DELETE FROM routes WHERE target_bot=?", (bot,))
+            db.execute("DELETE FROM jobs WHERE target_bot=?", (bot,))
+    print(f"{'FAILED' if failures else 'OK'}: {len(failures)} failure(s)")
+    sys.exit(1 if failures else 0)
+
+
+def main():
+    os.umask(0o077)
+    p = argparse.ArgumentParser(prog="broker-ctl")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
+    a = sub.add_parser("account")
+    a.add_argument("action", choices=["add", "rotate", "list"])
+    a.add_argument("name", nargs="?", default="")
+    r = sub.add_parser("route")
+    r.add_argument("action", choices=["set", "list", "delete", "signing-secret"])
+    r.add_argument("--from", dest="source")
+    r.add_argument("--to")
+    r.add_argument("--bot")
+    r.add_argument("--url", default="")
+    r.add_argument("--url-env", help="read the webhook URL from this environment variable")
+    r.add_argument("--auth-header", default="")
+    r.add_argument("--secret-file", help="file holding the auth header value")
+    r.add_argument("--secret-env", help="environment variable holding the auth header value")
+    r.add_argument("--max-classification", choices=list(server.LEVELS))
+    r.add_argument("--out")
+    j = sub.add_parser("jobs")
+    j.add_argument("--status", default="")
+    j.add_argument("--limit", type=int, default=20)
+    s = sub.add_parser("test-smoke")
+    s.add_argument("--url", default="")
+    args = p.parse_args()
+    broker = server.Broker()
+    try:
+        {"init": cmd_init, "account": cmd_account, "route": cmd_route,
+         "jobs": cmd_jobs, "test-smoke": cmd_smoke}[args.cmd](broker, args)
+    except server.BrokerError as exc:
+        sys.exit(exc.message)
+
+
+if __name__ == "__main__":
+    main()
