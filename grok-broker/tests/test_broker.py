@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -195,6 +196,26 @@ class PolicyTests(Base):
             db.execute("UPDATE jobs SET expires_at=1")
         self.assertEqual(self.req("/api/v1/status/" + job, "work")[1]["status"], "expired")
         self.assertEqual(self.req("/api/v1/reply", "work", {"job_id": job})[0], 409)
+
+
+class CtlTests(Base):
+    def ctl(self, *args):
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "broker-ctl")
+        return subprocess.run([sys.executable, script, *args], capture_output=True, text=True, check=True,
+                              env={**os.environ, "GROK_BROKER_DATA": self.tmp.name})
+
+    def test_route_list_warns_without_return_webhook(self):
+        self.broker.set_route("personal", "work", "builder", webhook_url=self.hook_url)
+        self.broker.set_route("personal", "personal", "self")
+        warning = "no work -> personal route with a webhook"
+        out = self.ctl("route", "list")
+        self.assertIn(warning, out.stderr)
+        self.assertEqual(out.stderr.count("warning:"), 1)
+        self.assertNotIn(self.hook_url, out.stdout + out.stderr)
+        self.broker.set_route("work", "personal", "home")
+        self.assertIn(warning, self.ctl("route", "list").stderr)
+        self.broker.set_route("work", "personal", "home", webhook_url=self.hook_url)
+        self.assertNotIn(warning, self.ctl("route", "list").stderr)
 
 
 class FlowAndWebhookTests(Base):

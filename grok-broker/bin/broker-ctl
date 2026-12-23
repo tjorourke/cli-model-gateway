@@ -54,10 +54,16 @@ def cmd_account(broker, args):
 def cmd_route(broker, args):
     if args.action == "list":
         with broker.db() as db:
-            for r in db.execute("SELECT * FROM routes ORDER BY from_account, to_account, target_bot"):
-                print(f"{r['from_account']} -> {r['to_account']}/{r['target_bot']} max={r['max_classification']} "
-                      f"webhook={'set' if r['webhook_url'] else 'none'} "
-                      f"auth_header={r['webhook_auth_header'] or 'none'}")
+            routes = db.execute("SELECT * FROM routes ORDER BY from_account, to_account, target_bot").fetchall()
+        wakes = {(r["from_account"], r["to_account"]) for r in routes if r["webhook_url"]}
+        for r in routes:
+            print(f"{r['from_account']} -> {r['to_account']}/{r['target_bot']} max={r['max_classification']} "
+                  f"webhook={'set' if r['webhook_url'] else 'none'} "
+                  f"auth_header={r['webhook_auth_header'] or 'none'}")
+        for source, to in sorted({(r["from_account"], r["to_account"]) for r in routes}):
+            if source != to and (to, source) not in wakes:
+                print(f"warning: no {to} -> {source} route with a webhook; "
+                      f"replies to {source}'s jobs will not wake {source}", file=sys.stderr)
         return
     if not (args.source and args.to and args.bot):
         sys.exit("--from, --to and --bot are required")
@@ -169,7 +175,8 @@ def main():
     a.add_argument("action", choices=["add", "rotate", "list"])
     a.add_argument("name", nargs="?", default="")
     r = sub.add_parser("route")
-    r.add_argument("action", choices=["set", "list", "delete", "signing-secret"])
+    r.add_argument("action", choices=["set", "list", "delete", "signing-secret"],
+                   help="signing-secret exports the key a receiver uses to verify X-Broker-Signature")
     r.add_argument("--from", dest="source")
     r.add_argument("--to")
     r.add_argument("--bot")
@@ -179,7 +186,7 @@ def main():
     r.add_argument("--secret-file", help="file holding the auth header value")
     r.add_argument("--secret-env", help="environment variable holding the auth header value")
     r.add_argument("--max-classification", choices=list(server.LEVELS))
-    r.add_argument("--out")
+    r.add_argument("--out", help="signing-secret: file to write (mode 0600)")
     j = sub.add_parser("jobs")
     j.add_argument("--status", default="")
     j.add_argument("--limit", type=int, default=20)
