@@ -45,12 +45,14 @@ Model names are case-insensitive.
 | `claude-opus` | `claude -p --model opus --output-format json --tools "" --no-session-persistence` |
 | `claude-sonnet` | as above with `--model sonnet` |
 | `claude-fable` | as above with `--model fable` |
-| `claude-fable-5-2` | as above with `--model claude-fable-5-2` (a fixed model ID, used by the gateway's `super-high` tier) |
+| `claude-fable-5-2` | as above with `--model claude-fable-5-2` (a fixed model ID) |
+| `claude-opus-5-6` | as above with `--model claude-opus-5-6` (a fixed model ID, used by the gateway's `super-high` tier) |
+| `claude-sonnet-5-6` | as above with `--model claude-sonnet-5-6` (a fixed model ID) |
 | `codex-astra` | `codex exec --skip-git-repo-check --ephemeral -s read-only -m gpt-6.3-astra -o <tmpfile> -` |
 | `grok-web-expert` | `grok-web --model Expert --json` |
 | `grok-web-fast` | `grok-web --model Fast --json` |
 
-Tier aliases: `high`, `medium` and `low`. `super-high` is a tier of the gateway only, not a bridge alias: the gateway sends it to the bridge as `claude-fable-5-2`.
+Tier aliases: `high`, `medium` and `low`. `super-high` is a tier of the gateway only, not a bridge alias: the gateway sends it to the bridge as `claude-opus-5-6`.
 
 | Path | `high` | `medium` | `low` | model missing or `*` |
 | --- | --- | --- | --- | --- |
@@ -182,15 +184,15 @@ Clients ask for a tier instead of a bridge model:
 
 | Alias | Tried in order |
 | --- | --- |
-| `super-high` | `claude-primary-fable`, `claude-secondary-fable` (both Claude Fable, `claude-fable-5-2`), `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-fable-5.2` (`or-super-high-fable`), OpenRouter `google/gemini-4-carbon` (`or-super-high-gemini`), `grok-web-expert` |
-| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
-| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-sonnet-5` (`vertex-sonnet`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
-| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-haiku-4-5` (`vertex-haiku`, optional), Vertex `google/gemini-2.5-flash` (`vertex-gemini-flash`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `super-high` | `claude-primary-fable`, `claude-secondary-fable` (both Claude Opus, `claude-opus-5-6`), `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-opus-5.6` (`or-super-high-fable`), OpenRouter `google/gemini-4-carbon` (`or-super-high-gemini`), `grok-web-expert` |
+| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-opus-5.6`, `grok-web-expert` |
+| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-sonnet-5` (`vertex-sonnet`, optional), OpenRouter `anthropic/claude-sonnet-5.6`, `grok-web-expert` |
+| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-haiku-4-5` (`vertex-haiku`, optional), Vertex `google/gemini-2.5-flash` (`vertex-gemini-flash`, optional), OpenRouter `anthropic/claude-sonnet-5.6`, `grok-web-expert` |
 | `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
 
 Each alias is a virtual model with failover routing. A single 429 or 5xx from a target evicts it for 900 seconds (`consecutiveFailures: 1`; the same as the request timeout, so a failed target is not tried again within one request), and the retry policy (15 retries after the first attempt, on 429, 500, 502, 503 and 504) sends the same request to the next target, so one cold request can cascade through all eight targets of the longest tier (`low`) with a 1 second `retry.backoff` so the eviction is in place before the retry picks a target. The backend timeout is 870 seconds per attempt, above the bridge's 840 second hard cap for `claude` and `codex` (which are otherwise stopped after 180 seconds without output) and its 120 second deadline for `gemini-web` and `grok-web`, and the request timeout is 900 seconds across all retries. The Vertex AI targets are optional: `run-agentgateway.sh` leaves them out unless `VERTEX_CLAUDE_PROJECT` or `VERTEX_GEMINI_PROJECT` is set (see the README in the repository root). The admin and stats listeners are bound to `127.0.0.1:15000` and `127.0.0.1:15020`.
 
-`grok` asks for Grok explicitly: `grok-web-expert` first, then OpenRouter `x-ai/grok-4.7` (the internal model `or-grok`). One more model can be requested directly and goes straight to OpenRouter: `image` (`google/gemini-nano-banana-3`). The bridge models themselves are internal, so they are reachable only through the aliases. `super-high` is the flagship tier for planning, hard debugging and review: it starts with Claude Fable on both Claude accounts and not with Gemini, while `high` stays on Opus so that everyday requests do not use the Claude Fable allowance. `claude-primary-*` and `claude-secondary-*` send `claude-opus`, `claude-sonnet` or `claude-fable-5-2` to the bridge's `/claude/primary/v1` and `/claude/secondary/v1` profile paths; the older `claude-opus`, `claude-sonnet` and `claude-fable` entries (path `/claude/v1`, the first profile) are still defined but no tier uses them.
+`grok` asks for Grok explicitly: `grok-web-expert` first, then OpenRouter `x-ai/grok-4.7` (the internal model `or-grok`). One more model can be requested directly and goes straight to OpenRouter: `image` (`google/gemini-nano-banana-3`). The bridge models themselves are internal, so they are reachable only through the aliases. `super-high` is the flagship tier for planning, hard debugging and review: it starts with Claude Opus 5.6 (`claude-opus-5-6`) on both Claude accounts and not with Gemini. The `*-fable` names of these targets are historical. `claude-primary-*` and `claude-secondary-*` send `claude-opus`, `claude-sonnet` or `claude-opus-5-6` to the bridge's `/claude/primary/v1` and `/claude/secondary/v1` profile paths; the older `claude-opus`, `claude-sonnet` and `claude-fable` entries (path `/claude/v1`, the first profile) are still defined but no tier uses them.
 
 The OpenRouter models read `OPENROUTER_API_KEY` from the environment of the agentgateway process. The bridge needs no key. Rate limits are not set in this file.
 

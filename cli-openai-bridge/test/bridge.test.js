@@ -61,7 +61,7 @@ const okRun = (extra = {}) => async ({ args }) => ({
 });
 const ALL_MODELS = [
   'gemini-carbon', 'gemini-neon', 'gemini-hydrogen',
-  'claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2',
+  'claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6',
   'codex-astra',
   'grok-web-expert', 'grok-web-fast',
 ];
@@ -136,7 +136,7 @@ describe('bridge', () => {
   test('GET /<provider>/v1/models lists only that provider', async () => {
     const ids = async (path) => (await (await app.get(path)).json()).data.map((m) => m.id);
     assert.deepEqual(await ids('/gemini/v1/models'), ['gemini-carbon', 'gemini-neon', 'gemini-hydrogen']);
-    assert.deepEqual(await ids('/claude/v1/models'), ['claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2']);
+    assert.deepEqual(await ids('/claude/v1/models'), ['claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6']);
     assert.deepEqual(await ids('/codex/v1/models'), ['codex-astra']);
     assert.deepEqual(await ids('/grok/v1/models'), ['grok-web-expert', 'grok-web-fast']);
   });
@@ -199,7 +199,7 @@ describe('bridge', () => {
   test('every model maps to the right CLI model', async () => {
     const expected = {
       'gemini-carbon': 'carbon', 'gemini-neon': 'neon', 'gemini-hydrogen': 'hydrogen',
-      'claude-opus': 'opus', 'claude-sonnet': 'sonnet', 'claude-fable': 'fable', 'claude-fable-5-2': 'claude-fable-5-2',
+      'claude-opus': 'opus', 'claude-sonnet': 'sonnet', 'claude-fable': 'fable', 'claude-fable-5-2': 'claude-fable-5-2', 'claude-opus-5-6': 'claude-opus-5-6', 'claude-sonnet-5-6': 'claude-sonnet-5-6',
       'codex-astra': 'gpt-6.3-astra',
       'grok-web-expert': 'Expert', 'grok-web-fast': 'Fast',
     };

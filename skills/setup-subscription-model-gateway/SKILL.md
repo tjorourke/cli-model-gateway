@@ -34,7 +34,7 @@ Report what is missing and what is already in place. Skip steps that are already
 
 ## Questions to ask
 
-1. Native macOS, or OrbStack? Native is simpler but does not load the subscription-router plugin, so there is no `auto` tier. OrbStack runs the plugin (automatic tier choice, quota gating, login alerts).
+1. Native macOS, or OrbStack? Both run stock Solo Enterprise for agentgateway with no custom plugin.
 2. Do you have an OpenRouter key and want it as a paid fallback? If not, leave `OPENROUTER_API_KEY` out.
 3. Do you have a second Claude account to add? If yes, create `claude-profiles.json` and sign in with `CLAUDE_CONFIG_DIR=~/.claude-secondary claude`.
 4. Vertex AI: not at all, direct with Application Default Credentials, or through a corporate gateway?

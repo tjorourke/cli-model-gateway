@@ -194,7 +194,7 @@ describe('configured profiles', () => {
       assert.equal((await bridge.chat('/claude/v1/chat/completions')).info.configDir, first);
       assert.equal((await bridge.chat('/v1/chat/completions', 'Hello', 'claude-opus')).info.configDir, first);
       const models = await bridge.get('/claude/second-acct/v1/models');
-      assert.deepEqual(models.json.data.map((m) => m.id), ['claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2']);
+      assert.deepEqual(models.json.data.map((m) => m.id), ['claude-opus', 'claude-sonnet', 'claude-fable', 'claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6']);
       assertError(await bridge.chat('/claude/nobody/v1/chat/completions'), 503, 'claude_profile_not_configured');
       assertError(await bridge.chat('/claude/primary/v1/chat/completions'), 503, 'claude_profile_not_configured');
       // Other providers are untouched by profiles.

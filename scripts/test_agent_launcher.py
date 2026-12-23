@@ -1,4 +1,4 @@
-"""Tests for agent-loop: Claude profile discovery, headroom routing and failover.
+"""Tests for agent-launcher (formerly agent-loop): Claude profile discovery, headroom routing and failover.
 
 Standalone and offline: a temporary HOME, stub binaries, no real configs and no
 live servers (the only listener is a local http.server on 127.0.0.1).
@@ -11,6 +11,8 @@ import json
 import os
 import shutil
 import socket
+import subprocess
+import sys
 import threading
 import tempfile
 import time
@@ -18,7 +20,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
 
-PATH = os.environ.get("AGENT_LOOP_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-loop")
+PATH = os.environ.get("AGENT_LOOP_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-launcher")
 PERSONAL = "11111111-1111-4111-8111-111111111111"
 WORK = "22222222-2222-4222-8222-222222222222"
 
@@ -796,6 +798,147 @@ class Picker(Base):
         argv, _ = i("claude", "/c", "low", None, False)
         self.assertEqual(argv[argv.index("--model") + 1], "haiku")
 
+
+
+ENV_DUMP_CLAUDE = """#!/usr/bin/env python3
+import os, json, sys
+keys = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]
+json.dump({k: os.environ.get(k) for k in keys}, open(os.environ["DUMP"], "w"))
+print("OK")
+"""
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LAUNCHER = os.path.join(HERE, "agent-launcher")
+LOOP_LINK = os.path.join(HERE, "agent-loop")
+
+
+class ClaudePassthrough(Base):
+    """Claude children get the gateway base URL, lose placeholder credentials and
+    lose stale oauth-tools-* model pins. Runs the real script with a stub claude."""
+
+    def setUp(self):
+        super().setUp()
+        self.stub = os.path.join(self.home, "stub-claude")
+        with open(self.stub, "w") as fh:
+            fh.write(ENV_DUMP_CLAUDE)
+        os.chmod(self.stub, 0o755)
+        self.dump = os.path.join(self.home, "dump.json")
+
+    def run_launcher(self, script=None, extra=None):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("AGENT_LOOP_", "AGENT_LAUNCHER_", "ANTHROPIC_"))}
+        env.update({
+            "HOME": self.home,
+            "DUMP": self.dump,
+            "AGENT_LAUNCHER_CONFIG": os.path.join(self.home, "no-such-config.env"),
+            "AGENT_LAUNCHER_BIN_CLAUDE": self.stub,
+            "AGENT_LAUNCHER_BIN_CODEX": "/nonexistent",
+            "AGENT_LAUNCHER_BIN_OPENCODE": "/nonexistent",
+            "AGENT_LAUNCHER_GATEWAY_URL": "http://127.0.0.1:9",
+        })
+        env.update(extra or {})
+        proc = subprocess.run(
+            [sys.executable, script or LAUNCHER, "--prefer", "claude", "--no-picker", "--quiet",
+             "--workdir", self.home, "Reply with just OK"],
+            env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("OK", proc.stdout)
+        with open(self.dump) as fh:
+            return json.load(fh)
+
+    def test_sets_base_url_and_drops_placeholder_credentials(self):
+        got = self.run_launcher(extra={"ANTHROPIC_AUTH_TOKEN": "placeholder", "ANTHROPIC_API_KEY": "key"})
+        self.assertEqual(got["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18790")
+        self.assertIsNone(got["ANTHROPIC_AUTH_TOKEN"])
+        self.assertIsNone(got["ANTHROPIC_API_KEY"])
+
+    def test_custom_base_url_with_new_and_old_variable(self):
+        got = self.run_launcher(extra={"AGENT_LAUNCHER_ANTHROPIC_BASE_URL": "https://gateway.example:8448/"})
+        self.assertEqual(got["ANTHROPIC_BASE_URL"], "https://gateway.example:8448")
+        got = self.run_launcher(extra={"AGENT_LOOP_ANTHROPIC_BASE_URL": "https://old.example:8448"})
+        self.assertEqual(got["ANTHROPIC_BASE_URL"], "https://old.example:8448")
+        got = self.run_launcher(extra={"AGENT_LOOP_ANTHROPIC_BASE_URL": "https://old.example:8448",
+                                       "AGENT_LAUNCHER_ANTHROPIC_BASE_URL": "https://new.example:8448"})
+        self.assertEqual(got["ANTHROPIC_BASE_URL"], "https://new.example:8448")
+
+    def test_empty_base_url_leaves_environment_alone(self):
+        got = self.run_launcher(extra={"AGENT_LAUNCHER_ANTHROPIC_BASE_URL": "",
+                                       "ANTHROPIC_BASE_URL": "https://kept.example"})
+        self.assertEqual(got["ANTHROPIC_BASE_URL"], "https://kept.example")
+
+    def test_strips_oauth_tools_pins_but_keeps_real_model_names(self):
+        got = self.run_launcher(extra={
+            "ANTHROPIC_MODEL": "oauth-tools-medium",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "oauth-tools-low",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "oauth-tools-high",
+            "ANTHROPIC_SMALL_FAST_MODEL": "oauth-tools-low",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "oauth-tools-medium",
+        })
+        for var in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
+            self.assertIsNone(got[var], var)
+        self.assertEqual(got["ANTHROPIC_DEFAULT_SONNET_MODEL"], "claude-sonnet-5-5")
+
+    def test_agent_loop_symlink_behaves_the_same(self):
+        self.assertTrue(os.path.islink(LOOP_LINK))
+        self.assertEqual(os.readlink(LOOP_LINK), "agent-launcher")
+        got = self.run_launcher(script=LOOP_LINK, extra={"ANTHROPIC_AUTH_TOKEN": "placeholder",
+                                                         "ANTHROPIC_MODEL": "oauth-tools-low"})
+        self.assertEqual(got["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18790")
+        self.assertIsNone(got["ANTHROPIC_AUTH_TOKEN"])
+        self.assertIsNone(got["ANTHROPIC_MODEL"])
+
+    def test_help_works_through_both_names(self):
+        for script in (LAUNCHER, LOOP_LINK):
+            proc = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True,
+                                  timeout=30, env={**os.environ, "HOME": self.home})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("agent-launcher", proc.stdout)
+
+
+class LauncherConfigPaths(Base):
+    def write(self, rel, text):
+        path = os.path.join(self.home, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        return path
+
+    def with_home(self):
+        mod = self.mod
+        mod.HOME = self.home
+        mod.CONFIG_ENV_PATH = os.path.join(self.home, ".config", "agent-launcher", "config.env")
+        mod.LEGACY_CONFIG_ENV_PATH = os.path.join(self.home, ".config", "agent-loop", "config.env")
+        return mod
+
+    def test_legacy_config_used_when_new_one_is_missing(self):
+        os.environ.pop("AGENT_LOOP_CONFIG", None)
+        self.write(".config/agent-loop/config.env", "AGENT_LOOP_GATEWAY_URL=http://127.0.0.1:11\n")
+        env = {}
+        self.with_home().load_config_env(env)
+        self.assertEqual(env.get("AGENT_LOOP_GATEWAY_URL"), "http://127.0.0.1:11")
+
+    def test_new_config_wins_over_legacy_config(self):
+        os.environ.pop("AGENT_LOOP_CONFIG", None)
+        self.write(".config/agent-loop/config.env", "AGENT_LOOP_GATEWAY_URL=http://127.0.0.1:11\n")
+        self.write(".config/agent-launcher/config.env", "AGENT_LOOP_GATEWAY_URL=http://127.0.0.1:22\n")
+        env = {}
+        self.with_home().load_config_env(env)
+        self.assertEqual(env.get("AGENT_LOOP_GATEWAY_URL"), "http://127.0.0.1:22")
+
+    def test_launcher_keys_in_config_file_map_to_old_names(self):
+        env = {}
+        path = self.write("c.env", "AGENT_LAUNCHER_GATEWAY_URL=http://127.0.0.1:33\nPATH=/evil\n")
+        self.mod.load_config_env(env, path)
+        self.assertEqual(env, {"AGENT_LOOP_GATEWAY_URL": "http://127.0.0.1:33"})
+
+    def test_launcher_env_alias_overrides_old_name(self):
+        env = {"AGENT_LOOP_TIERS": "low", "AGENT_LAUNCHER_TIERS": "high", "AGENT_LAUNCHER_CONFIG": "x"}
+        self.mod.apply_launcher_env_aliases(env)
+        self.assertEqual(env["AGENT_LOOP_TIERS"], "high")
 
 if __name__ == "__main__":
     unittest.main()

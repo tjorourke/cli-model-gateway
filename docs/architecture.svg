@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="924" viewBox="0 0 1200 924" role="img" aria-labelledby="title desc" font-family="Arial, sans-serif" text-anchor="middle" fill="#132d46">
 <title id="title">How requests reach the CLIs</title>
-<desc id="desc">Solo Enterprise for agentgateway loads the Rust plugin in OrbStack. It routes auto requests, checks quota and alerts on expired logins. The bridge runs CLIs on macOS. Paid APIs are called directly.</desc>
+<desc id="desc">Stock Solo Enterprise for agentgateway in OrbStack, with no custom plugin. It serves adaptive auto routing, failover tiers and Anthropic passthrough. The bridge runs CLIs on macOS. Paid APIs are called directly.</desc>
 <defs>
 <marker id="tip0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#21529b"/></marker>
 <marker id="tip1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#006c62"/></marker>
@@ -14,22 +14,22 @@
 <rect x="32" y="154" width="1136" height="424" rx="14" fill="#e8effc" stroke="#acc5ee" stroke-width="2"/>
 <text x="600" y="194" font-size="22" fill="#21529b" font-weight="bold">OrbStack Linux container</text>
 <text x="600" y="236" font-size="32" fill="#132d46" font-weight="bold">Solo Enterprise for agentgateway   ·   2026.12.2</text>
-<text x="600" y="277" font-size="24" fill="#21529b" font-weight="bold">subscription-router   /   Native Rust plugin (.so)</text>
+<text x="600" y="277" font-size="24" fill="#21529b" font-weight="bold">Stock build, no custom plugins</text>
 <rect x="61" y="302" width="344" height="132" rx="14" fill="white" stroke="none" stroke-width="2"/>
-<text x="233" y="343" font-size="23" fill="#132d46" font-weight="bold">Automatic tier selection</text>
-<text x="233" y="381" font-size="21" fill="#415971">X-Task-Kind, then X-Caller,</text>
-<text x="233" y="410" font-size="21" fill="#415971">then prompt complexity</text>
+<text x="233" y="343" font-size="23" fill="#132d46" font-weight="bold">Adaptive routing</text>
+<text x="233" y="381" font-size="21" fill="#415971">auto and claude-auto</text>
+<text x="233" y="410" font-size="21" fill="#415971">routing.auto</text>
 <rect x="428" y="302" width="344" height="132" rx="14" fill="white" stroke="none" stroke-width="2"/>
-<text x="600" y="343" font-size="23" fill="#132d46" font-weight="bold">Subscription quotas</text>
-<text x="600" y="381" font-size="21" fill="#415971">Profile usage and manual caps</text>
-<text x="600" y="410" font-size="21" fill="#415971">HTTP 503 if capped</text>
+<text x="600" y="343" font-size="23" fill="#132d46" font-weight="bold">Anthropic passthrough</text>
+<text x="600" y="381" font-size="21" fill="#415971">Claude Code sends its own login</text>
+<text x="600" y="410" font-size="21" fill="#415971">anthropic-oauth-* and claude-* models</text>
 <rect x="795" y="302" width="344" height="132" rx="14" fill="white" stroke="none" stroke-width="2"/>
-<text x="967" y="343" font-size="23" fill="#132d46" font-weight="bold">Auth-expiry alerts</text>
-<text x="967" y="381" font-size="21" fill="#415971">One webhook per backend</text>
-<text x="967" y="410" font-size="21" fill="#415971">and model until HTTP 200</text>
+<text x="967" y="343" font-size="23" fill="#132d46" font-weight="bold">Failover on 429 or 5xx</text>
+<text x="967" y="381" font-size="21" fill="#415971">Next target in the tier,</text>
+<text x="967" y="410" font-size="21" fill="#415971">Vertex AI and OpenRouter included</text>
 <rect x="61" y="457" width="1078" height="94" rx="14" fill="#21529b" stroke="none" stroke-width="2"/>
 <text x="600" y="495" font-size="25" fill="white" font-weight="bold">Virtual models and failover</text>
-<text x="600" y="528" font-size="22" fill="white">super-high     /     high     /     medium     /     low     /     grok     /     image</text>
+<text x="600" y="528" font-size="22" fill="white">auto     /     claude-auto     /     super-high     /     high     /     medium     /     low     /     oauth-tools-*     /     grok</text>
 <path d="M165 578 V658" fill="none" stroke="#006c62" stroke-width="3" marker-end="url(#tip1)"/>
 <path d="M834 578 V658" fill="none" stroke="#21529b" stroke-width="3" marker-end="url(#tip0)"/>
 <text x="412" y="628" font-size="21" fill="#006c62" font-weight="bold">http://host.docker.internal:18780</text>
