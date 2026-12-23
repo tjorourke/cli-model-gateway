@@ -6,7 +6,7 @@ server.py: an adapter cannot set auth or signature headers and cannot bypass a c
 import json
 
 REPLY_FIELDS = ("job_id", "status", "summary", "body", "plan", "artifacts", "classification",
-                "approval_ttl_seconds")
+                "approval_ttl_seconds", "attachments")
 
 
 class AdapterError(ValueError):

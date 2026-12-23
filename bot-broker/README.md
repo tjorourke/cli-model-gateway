@@ -80,7 +80,8 @@ discovery-only key (`discovery_key_sha256` in `config.json`) that allows `initia
 ## MCP
 
 Tools: `broker_send`, `broker_reply`, `broker_approve`, `broker_status`, `broker_inbox`,
-`broker_approvals`, `broker_health`. A federating gateway may prefix them with its target name.
+`broker_approvals`, `broker_health`, `broker_upload_file`, `broker_get_file`, `broker_delete_file`. A federating
+gateway may prefix them with its target name.
 
 ### stdio
 
@@ -150,6 +151,40 @@ has not been tested against the real product.
 - Vendor-shaped replies go to `POST /api/v1/adapters/<name>/reply`. Auth and caps are the same as
   `/api/v1/reply`.
 - To add one: subclass `adapters.base.Adapter` in a new module and register it in `adapters/__init__.py`.
+
+## Files
+
+A file is uploaded for one receiving account, then optionally attached to a send or reply by `file_id`.
+Bytes are kept in `<data dir>/files/` (mode 0600) and metadata in `broker.db`.
+
+```bash
+broker-cli upload shot.png --to work [--classification public|internal] [--ttl SECONDS] [--keep]
+broker-cli send --to work --bot work-bot --subject "..." --body "..." --attach FILE_ID   # repeatable
+broker-cli reply JOB_ID --attach FILE_ID
+broker-cli download FILE_ID -o shot.png
+broker-cli delete FILE_ID
+```
+
+| REST | Notes |
+|---|---|
+| `POST /api/v1/files` | Raw bytes with `?to_account=&filename=` (plus `mime_type`, `classification`, `ttl_seconds`, `delete_after_download`), `multipart/form-data` with a `file` part, or JSON with `content_base64`. Returns 201. |
+| `GET /api/v1/files/ID` | Raw bytes; sender or receiver only. `?consume=true` deletes whoever reads. `X-Broker-File-Deleted` says whether this read deleted it. |
+| `GET /api/v1/files/ID/meta` | Metadata; consumes nothing. |
+| `DELETE /api/v1/files/ID` | Sender or receiver; safe to repeat. |
+
+- Limit 25 MiB per file, at most 10 attachments per message. TTL is 24h by default and 7 days at most; expired
+  files are removed by a 60-second sweep.
+- **Delete after download** is the default. The receiver's first download removes the file before the bytes are
+  sent; later reads get 410 (404 for an unknown ID). If the connection drops, upload it again. The sender's own
+  reads do not delete it.
+- A route to the receiving account is required. Caps are those under [Classification](#classification), except
+  that `confidential` files are always refused. An attachment must also fit the cap of the route it is sent over.
+- `broker_get_file` returns images up to 4 MiB (not SVG) as an MCP image block, which counts as a download.
+  Anything else returns metadata only and is left in place: fetch it over REST or with `broker-cli`.
+- **Behind a proxy**, check its body limit. agentgateway's MCP route rejects bodies over about 2 MB, which
+  stops `broker_upload_file` at roughly 1.5 MiB and loses a larger inline image after it has been consumed. Set
+  `"max_inline_image_bytes": 1433600` in `config.json`, or raise the proxy's limit. REST is not affected.
+- There is no per-account storage quota and file content is not inspected.
 
 ## Approvals
 
