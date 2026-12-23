@@ -287,6 +287,13 @@ class MCPFileTests(FileBase):
             self.assertFalse(json.loads(content[0]["text"])["deleted_after_this_read"])
             self.assertEqual(self.get(file_id)[2], data)
 
+    def test_configured_inline_limit(self):
+        server.write_private(os.path.join(self.tmp.name, "config.json"),
+                             json.dumps({"max_inline_image_bytes": len(PNG) - 1}))
+        file_id = self.put()
+        self.assertEqual(len(self.call("work", "broker_get_file", {"file_id": file_id})["content"]), 1)
+        self.assertIn(file_id, self.stored())
+
     def test_delete_and_attach(self):
         file_id = self.put()
         sent = self.call("personal", "broker_send", self.msg(attachments=[file_id]))

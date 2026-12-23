@@ -458,10 +458,14 @@ class Broker:
 
     def get_file(self, account, file_id=""):
         """MCP read: small images come back inline; anything else is metadata only and stays put."""
+        # A proxy with a smaller body limit would drop the response after the file was consumed,
+        # so config.json can lower the threshold.
+        limit = min(MAX_INLINE_IMAGE, int(load_config(self.dir).get("max_inline_image_bytes", MAX_INLINE_IMAGE)))
+
         def inline(row):
             kind = row["mime_type"].lower()
             # SVG is markup that image content blocks cannot render, so it must not be consumed here.
-            return kind.startswith("image/") and kind != "image/svg+xml" and row["size_bytes"] <= MAX_INLINE_IMAGE
+            return kind.startswith("image/") and kind != "image/svg+xml" and row["size_bytes"] <= limit
 
         meta, data, deleted = self.read_file(account, file_id, wanted=inline)
         meta["deleted_after_this_read"] = deleted

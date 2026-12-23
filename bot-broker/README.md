@@ -181,6 +181,9 @@ broker-cli delete FILE_ID
   that `confidential` files are always refused. An attachment must also fit the cap of the route it is sent over.
 - `broker_get_file` returns images up to 4 MiB (not SVG) as an MCP image block, which counts as a download.
   Anything else returns metadata only and is left in place: fetch it over REST or with `broker-cli`.
+- **Behind a proxy**, check its body limit. agentgateway's MCP route rejects bodies over about 2 MB, which
+  stops `broker_upload_file` at roughly 1.5 MiB and loses a larger inline image after it has been consumed. Set
+  `"max_inline_image_bytes": 1433600` in `config.json`, or raise the proxy's limit. REST is not affected.
 - There is no per-account storage quota and file content is not inspected.
 
 ## Approvals
