@@ -33,7 +33,7 @@
 #   - llm.virtualModels: the aliases that clients request (super-high, high, medium,
 #     low, grok), each with failover targets tried from priority 0 upwards. super-high
 #     is the flagship tier: Claude Fable on both Claude accounts first (the bridge model
-#     claude-fable-5-2), then codex-astra, vertex-opus, OpenRouter and grok-web. high
+#     claude-opus-5-6), then codex-astra, vertex-opus, OpenRouter and grok-web. high
 #     stays on Opus, so everyday work does not use the Fable allowance.
 #   - A 429 or 5xx evicts a target for 900s, the same as requestTimeout, and the retry
 #     policy moves the request to the next priority. retry.backoff is 1s, so the
@@ -228,7 +228,7 @@ llm:
           formats:
             - type: completions
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
         baseUrl: http://__BRIDGE_HOST__:18780/claude/primary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -274,7 +274,7 @@ llm:
           formats:
             - type: completions
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
         baseUrl: http://__BRIDGE_HOST__:18780/claude/secondary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -336,7 +336,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -347,7 +347,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-opus-5-5
+        model: claude-opus-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -358,7 +358,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -465,7 +465,7 @@ llm:
       visibility: internal
       provider: openrouter
       params:
-        model: anthropic/claude-opus-5.5
+        model: anthropic/claude-opus-5.6
         apiKey: "$OPENROUTER_API_KEY"
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -477,7 +477,7 @@ llm:
       visibility: internal
       provider: openrouter
       params:
-        model: anthropic/claude-sonnet-5.5
+        model: anthropic/claude-sonnet-5.6
         apiKey: "$OPENROUTER_API_KEY"
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -489,7 +489,7 @@ llm:
       visibility: internal
       provider: openrouter
       params:
-        model: anthropic/claude-sonnet-5.5
+        model: anthropic/claude-sonnet-5.6
         apiKey: "$OPENROUTER_API_KEY"
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -502,7 +502,7 @@ llm:
       visibility: internal
       provider: openrouter
       params:
-        model: anthropic/claude-fable-5.2
+        model: anthropic/claude-opus-5.6
         apiKey: "$OPENROUTER_API_KEY"
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"

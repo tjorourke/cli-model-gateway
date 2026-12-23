@@ -15,6 +15,9 @@ export const MODELS = {
   // A pinned model ID, not the "fable" alias, so it does not move when the alias does.
   // The gateway's super-high tier uses it on the Claude profile paths.
   'claude-fable-5-2': { provider: 'claude', cliModel: 'claude-fable-5-2' },
+  // Pinned Claude 5.6 model IDs (released 21 Dec 2026), passed to claude --model as-is.
+  'claude-opus-5-6': { provider: 'claude', cliModel: 'claude-opus-5-6' },
+  'claude-sonnet-5-6': { provider: 'claude', cliModel: 'claude-sonnet-5-6' },
   'codex-astra': { provider: 'codex', cliModel: 'gpt-6.3-astra' },
   // cliModel is the label in the grok.com model picker, passed as grok-web --model.
   'grok-web-expert': { provider: 'grok', cliModel: 'Expert' },

@@ -82,17 +82,17 @@ For a failover alias, agentgateway tries the targets in this order.
 
 | Alias | Tried in order |
 | --- | --- |
-| `super-high` | `claude-primary-fable`, `claude-secondary-fable` (both Claude Fable, `claude-fable-5-2`), `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-fable-5.2` (`or-super-high-fable`), OpenRouter `google/gemini-4-carbon` (`or-super-high-gemini`), `grok-web-expert` |
-| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-opus-5.5`, `grok-web-expert` |
-| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-sonnet-5` (`vertex-sonnet`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
-| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-haiku-4-5` (`vertex-haiku`, optional), Vertex `google/gemini-2.5-flash` (`vertex-gemini-flash`, optional), OpenRouter `anthropic/claude-sonnet-5.5`, `grok-web-expert` |
+| `super-high` | `claude-primary-fable`, `claude-secondary-fable` (both Claude Opus, `claude-opus-5-6`), `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-opus-5.6` (`or-super-high-fable`), OpenRouter `google/gemini-4-carbon` (`or-super-high-gemini`), `grok-web-expert` |
+| `high` | `gemini-carbon`, `claude-primary-opus`, `claude-secondary-opus`, `codex-astra`, Vertex `claude-opus-5-5` (`vertex-opus`, optional), OpenRouter `anthropic/claude-opus-5.6`, `grok-web-expert` |
+| `medium` | `gemini-neon`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-sonnet-5` (`vertex-sonnet`, optional), OpenRouter `anthropic/claude-sonnet-5.6`, `grok-web-expert` |
+| `low` | `gemini-hydrogen`, `claude-primary-sonnet`, `claude-secondary-sonnet`, `codex-astra`, Vertex `claude-haiku-4-5` (`vertex-haiku`, optional), Vertex `google/gemini-2.5-flash` (`vertex-gemini-flash`, optional), OpenRouter `anthropic/claude-sonnet-5.6`, `grok-web-expert` |
 | `image` | OpenRouter `google/gemini-nano-banana-3` (direct) |
 | `grok` | `grok-web-expert`, OpenRouter `x-ai/grok-4.7` |
 | `auto` | adaptive routing over `gemini-hydrogen`, `gemini-neon`, `claude-primary-opus` |
 | `claude-auto` | adaptive routing over `anthropic-oauth-haiku`, `anthropic-oauth-sonnet`, `anthropic-oauth-opus` |
 | `oauth-tools-low`, `oauth-tools-medium`, `oauth-tools-high`, `oauth-tools-super-high` | the matching `anthropic-oauth-*` passthrough model, then Vertex AI, then OpenRouter |
 
-Use `super-high` for planning, architecture, debugging and reviews. It tries Claude Fable on both accounts before Codex. The bridge passes the fixed model ID `claude-fable-5-2` to Claude. The `high` tier uses Opus for Claude requests, so everyday coding does not use the Fable allowance.
+Use `super-high` for planning, architecture, debugging and reviews. It tries Claude Opus 5.6 on both accounts before Codex, and does not start with Gemini. The bridge passes the fixed model ID `claude-opus-5-6` to Claude. The `*-fable` names of these targets are historical.
 
 `super-high`, `high`, `medium`, `low` and `grok` are virtual models with failover. The order in `high`, `medium` and `low` is Gemini, the primary Claude account, the secondary Claude account, Codex, Vertex AI (optional), OpenRouter, then grok.com through `grok-web` as the last resort. One 429 or 5xx evicts a target for 900 seconds, the same as the request timeout, so a target that has failed is not tried again by the same request. The retry policy (15 retries after the first attempt, on 429, 500, 502, 503 and 504, with a 1 second pause before each retry) moves the request to the next target, so a single request can cascade through all eight targets of the longest tier (`low`). The pause is there because eviction is applied by a background worker: without it, the retry could reach the same target again before the worker had moved it out. In the slowest case, where three targets each run into the 300 second bridge timeout for `claude` or `codex`, nothing is left of the 900 second request timeout for the later ones. A Claude profile that is not configured or closed by its usage gate answers 503 at once and costs no time.
 
@@ -309,7 +309,7 @@ The sample below matches `agentgateway/agentgateway.example.yaml` exactly. The r
 #   - llm.virtualModels: the aliases that clients request (super-high, high, medium,
 #     low, grok), each with failover targets tried from priority 0 upwards. super-high
 #     is the flagship tier: Claude Fable on both Claude accounts first (the bridge model
-#     claude-fable-5-2), then codex-astra, vertex-opus, OpenRouter and grok-web. high
+#     claude-opus-5-6), then codex-astra, vertex-opus, OpenRouter and grok-web. high
 #     stays on Opus, so everyday work does not use the Fable allowance.
 #   - A 429 or 5xx evicts a target for 900s, the same as requestTimeout, and the retry
 #     policy moves the request to the next priority. retry.backoff is 1s, so the
@@ -504,7 +504,7 @@ llm:
           formats:
             - type: completions
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
         baseUrl: http://__BRIDGE_HOST__:18780/claude/primary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -550,7 +550,7 @@ llm:
           formats:
             - type: completions
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
         baseUrl: http://__BRIDGE_HOST__:18780/claude/secondary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -612,7 +612,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -623,7 +623,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-opus-5-5
+        model: claude-opus-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -634,7 +634,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -741,7 +741,7 @@ llm:
       visibility: internal
       provider: openrouter
       params:
-        model: anthropic/claude-opus-5.5
+        model: anthropic/claude-opus-5.6
         apiKey: "$OPENROUTER_API_KEY"
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -753,7 +753,7 @@ llm:
       visibility: internal
       provider: openrouter
       params:
-        model: anthropic/claude-sonnet-5.5
+        model: anthropic/claude-sonnet-5.6
         apiKey: "$OPENROUTER_API_KEY"
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -765,7 +765,7 @@ llm:
       visibility: internal
       provider: openrouter
       params:
-        model: anthropic/claude-sonnet-5.5
+        model: anthropic/claude-sonnet-5.6
         apiKey: "$OPENROUTER_API_KEY"
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -778,7 +778,7 @@ llm:
       visibility: internal
       provider: openrouter
       params:
-        model: anthropic/claude-fable-5.2
+        model: anthropic/claude-opus-5.6
         apiKey: "$OPENROUTER_API_KEY"
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"

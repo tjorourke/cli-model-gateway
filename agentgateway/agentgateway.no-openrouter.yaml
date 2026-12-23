@@ -61,7 +61,7 @@
 #     but are not in any tier.
 #   - super-high is the flagship tier, for planning, debugging and review work that
 #     asks for it by name. Its chain is claude-primary-fable -> claude-secondary-fable
-#     (the bridge model claude-fable-5-2, which runs claude -p --model claude-fable-5-2)
+#     (the bridge model claude-opus-5-6, which runs claude -p --model claude-opus-5-6)
 #     -> codex-astra -> vertex-opus -> or-super-high-fable -> or-super-high-gemini
 #     -> grok-web-expert. It does not start with gemini-web. high stays on Opus, so
 #     everyday high requests do not use the Claude Fable allowance. Fable is not
@@ -284,7 +284,7 @@ llm:
           formats:
             - type: completions
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
         baseUrl: http://__BRIDGE_HOST__:18780/claude/primary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -330,7 +330,7 @@ llm:
           formats:
             - type: completions
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
         baseUrl: http://__BRIDGE_HOST__:18780/claude/secondary/v1
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
@@ -392,7 +392,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-fable-5-2
+        model: claude-opus-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -403,7 +403,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-opus-5-5
+        model: claude-opus-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
@@ -414,7 +414,7 @@ llm:
       visibility: internal
       provider: anthropic
       params:
-        model: claude-sonnet-5-5
+        model: claude-sonnet-5-6
       health:
         unhealthyExpression: "response.code == 429 || response.code >= 500"
         eviction:
